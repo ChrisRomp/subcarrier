@@ -203,9 +203,13 @@ function createFakeRuntime(overrides?: {
   });
 
   const streamManager: StreamManagerLike = {
-    status: ((leaseId?: string) => {
+    status: ((leaseId?: string, generationId?: string) => {
       if (leaseId !== undefined) {
-        return streamStatuses.get(leaseId) ?? null;
+        const current = streamStatuses.get(leaseId) ?? null;
+        if (generationId !== undefined && current?.generationId !== generationId) {
+          return null;
+        }
+        return current;
       }
       return [...streamStatuses.values()];
     }) as StreamManagerLike["status"],

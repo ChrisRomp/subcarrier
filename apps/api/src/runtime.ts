@@ -51,6 +51,7 @@ export interface TunerBrokerLike {
 export interface StreamManagerLike {
   status(): StreamStatus[];
   status(leaseId: string): StreamStatus | null;
+  status(leaseId: string, generationId: string): StreamStatus | null;
   shutdown(): Promise<void>;
 }
 

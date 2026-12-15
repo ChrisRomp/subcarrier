@@ -800,8 +800,12 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
       return sendError(reply, 400, "invalid_path", "Invalid HLS file path");
     }
 
-    const streamStatus = active.streamManager.status(leaseId);
-    if (!streamStatus || streamStatus.generationId !== generationId) {
+    const streamStatus = active.streamManager.status(leaseId, generationId);
+    if (
+      !streamStatus ||
+      streamStatus.leaseId !== leaseId ||
+      streamStatus.generationId !== generationId
+    ) {
       return sendError(reply, 404, "not_found", "Active HLS generation not found");
     }
 

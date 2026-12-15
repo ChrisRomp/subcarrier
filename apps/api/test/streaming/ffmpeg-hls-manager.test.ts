@@ -1416,4 +1416,99 @@ describe("FfmpegHlsManager", () => {
     await stopPromise;
     expect(manager.status("lease-stop-race")).toBeNull();
   });
+
+  it("retains exact retired generation status through retune stop, replacement readiness, and cleanup grace", async () => {
+    const { clock, fs, spawnCalls, manager } = createHarness();
+
+    const startPromise = manager.start({
+      leaseId: "lease-retune-drain",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+    await flushMicrotasks();
+    const gen1 = spawnCalls[0];
+    fs.writeFixtureFiles(gen1.generationDir);
+    await clock.advanceBy(100);
+    const status1 = await startPromise;
+
+    expect(manager.status("lease-retune-drain", status1.generationId)).toEqual(status1);
+
+    // Hold gen1 in stopping state until SIGKILL so we can inspect during stop + readiness.
+    gen1.child.ignoreSigterm = true;
+    const retunePromise = manager.retune({
+      leaseId: "lease-retune-drain",
+      tunerId: "tuner0",
+      channel: "4.1",
+      expectedGenerationId: status1.generationId,
+    });
+    await flushMicrotasks();
+
+    // Immediately after retune begins: active status is null, but exact old generation is still statusable.
+    expect(manager.status("lease-retune-drain")).toBeNull();
+    expect(manager.status()).toEqual([]);
+    expect(manager.status("lease-retune-drain", status1.generationId)).toMatchObject({
+      leaseId: "lease-retune-drain",
+      generationId: status1.generationId,
+      generationDir: gen1.generationDir,
+      channel: "2.1",
+      state: "stopping",
+    });
+    expect(manager.status("other-lease", status1.generationId)).toBeNull();
+    expect(manager.status("lease-retune-drain", "gen-unknown-0001")).toBeNull();
+
+    // Advance stopGraceMs so gen1 finishes stopping and gen2 spawns (still waiting for readiness).
+    await clock.advanceBy(2_000);
+    expect(spawnCalls).toHaveLength(2);
+    const gen2 = spawnCalls[1];
+
+    expect(manager.status("lease-retune-drain")).toBeNull();
+    expect(manager.status("lease-retune-drain", status1.generationId)).toMatchObject({
+      leaseId: "lease-retune-drain",
+      generationId: status1.generationId,
+      generationDir: gen1.generationDir,
+      channel: "2.1",
+      state: "stopped",
+    });
+
+    // Bring gen2 to readiness: both new active and old retired generations are statusable by exact id.
+    fs.writeFixtureFiles(gen2.generationDir);
+    await clock.advanceBy(100);
+    const status2 = await retunePromise;
+
+    expect(manager.status("lease-retune-drain")).toEqual(status2);
+    expect(manager.status()).toEqual([status2]);
+    expect(manager.status("lease-retune-drain", status2.generationId)).toEqual(status2);
+    expect(manager.status("lease-retune-drain", status1.generationId)).toMatchObject({
+      leaseId: "lease-retune-drain",
+      generationId: status1.generationId,
+      generationDir: gen1.generationDir,
+      channel: "2.1",
+      state: "stopped",
+    });
+
+    // Old generation remains statusable right up to cleanup grace expiry.
+    await clock.advanceBy(9_899);
+    expect(fs.removed).not.toContain(gen1.generationDir);
+    expect(manager.status("lease-retune-drain", status1.generationId)).not.toBeNull();
+
+    // Once cleanup removes directory, old generation lookup is removed while new generation stays active.
+    await clock.advanceBy(1);
+    expect(fs.removed).toContain(gen1.generationDir);
+    expect(manager.status("lease-retune-drain", status1.generationId)).toBeNull();
+    expect(manager.status("lease-retune-drain", status2.generationId)).toEqual(status2);
+
+    // Stopping gen2 also retains retired status during cleanup grace, and shutdown clears it.
+    await manager.stop("lease-retune-drain", status2.generationId);
+    expect(manager.status("lease-retune-drain")).toBeNull();
+    expect(manager.status("lease-retune-drain", status2.generationId)).toMatchObject({
+      leaseId: "lease-retune-drain",
+      generationId: status2.generationId,
+      generationDir: gen2.generationDir,
+      state: "stopped",
+    });
+
+    await manager.shutdown();
+    expect(manager.status("lease-retune-drain", status2.generationId)).toBeNull();
+    expect(fs.removed).toContain(gen2.generationDir);
+  });
 });

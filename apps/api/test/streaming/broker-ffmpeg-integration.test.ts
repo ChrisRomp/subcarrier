@@ -354,6 +354,15 @@ describe("TunerBroker + FfmpegStreamDriver + FfmpegHlsManager integration", () =
     expect(spawnCalls[0].child.signalsReceived).toContain("SIGTERM");
     expect(spawnCalls[1].streamUrl).toBe("http://192.168.50.10:5004/tuner0/v4.1");
 
+    // While gen2 is starting, active lease status is null, but exact gen1 remains statusable for HLS drain.
+    expect(manager.status(tune1.session.leaseId)).toBeNull();
+    expect(manager.status(tune1.session.leaseId, tune1.session.generation)).toMatchObject({
+      leaseId: tune1.session.leaseId,
+      generationId: tune1.session.generation,
+      generationDir: spawnCalls[0].generationDir,
+      state: "stopped",
+    });
+
     fs.writeFixtureFiles(spawnCalls[1].generationDir);
     await clock.advanceBy(100);
     const retuned = await retunePromise;
@@ -366,6 +375,8 @@ describe("TunerBroker + FfmpegStreamDriver + FfmpegHlsManager integration", () =
     expect(retuned.session.channelId).toBe("4.1");
     expect(retuned.session.generation).not.toBe(tune1.session.generation);
     expect(retuned.session.generation).toBe(manager.status(tune1.session.leaseId)?.generationId);
+    expect(manager.status(tune1.session.leaseId, retuned.session.generation)?.state).toBe("running");
+    expect(manager.status(tune1.session.leaseId, tune1.session.generation)?.state).toBe("stopped");
 
     // Quality change to "mobile" appends ?transcode=mobile; "none" omits it.
     const q1Promise = broker.changeQuality(tune1.session.viewerToken, "mobile");
@@ -387,6 +398,9 @@ describe("TunerBroker + FfmpegStreamDriver + FfmpegHlsManager integration", () =
     await clock.advanceBy(100);
     const q2 = await q2Promise;
     expect(q2.ok).toBe(true);
+    if (!q2.ok) {
+      throw new Error("Expected q2 to succeed");
+    }
 
     // 4. Both viewers leave -> after idleGraceMs, broker stops FFmpeg generation.
     await broker.leave(tune1.session.viewerToken);
@@ -396,11 +410,18 @@ describe("TunerBroker + FfmpegStreamDriver + FfmpegHlsManager integration", () =
     await clock.advanceBy(5_000);
     expect(spawnCalls[3].child.signalsReceived).toContain("SIGTERM");
     expect(manager.status(tune1.session.leaseId)).toBeNull();
+    expect(manager.status(tune1.session.leaseId, q2.session.generation)).toMatchObject({
+      leaseId: tune1.session.leaseId,
+      generationId: q2.session.generation,
+      generationDir: spawnCalls[3].generationDir,
+      state: "stopped",
+    });
     expect(broker.getSnapshot().leases).toHaveLength(0);
 
-    // After cleanupGraceMs, HLS generation directory is deleted.
+    // After cleanupGraceMs, HLS generation directory and retired lookup are removed.
     await clock.advanceBy(10_000);
     expect(fs.removed).toContain(spawnCalls[3].generationDir);
+    expect(manager.status(tune1.session.leaseId, q2.session.generation)).toBeNull();
 
     broker.dispose();
     await manager.shutdown();

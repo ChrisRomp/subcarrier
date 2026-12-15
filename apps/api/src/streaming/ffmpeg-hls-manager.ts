@@ -124,6 +124,7 @@ export class FfmpegHlsManager {
   private readonly onUnexpectedExit?: (event: UnexpectedStreamExitEvent) => void | Promise<void>;
 
   private readonly activeLeases = new Map<string, ActiveGeneration>();
+  private readonly retiredGenerations = new Map<string, ActiveGeneration>();
   private readonly startingGenerations = new Set<ActiveGeneration>();
   private readonly stoppingGenerations = new Set<ActiveGeneration>();
   private readonly inFlightLeases = new Set<string>();
@@ -250,6 +251,7 @@ export class FfmpegHlsManager {
       this.activeLeases.delete(leaseId);
       previous.stopping = true;
       previous.state = "stopping";
+      this.retainRetiredGeneration(previous);
       this.stoppingGenerations.add(previous);
       try {
         await this.stopChildProcess(previous.child);
@@ -258,10 +260,11 @@ export class FfmpegHlsManager {
       }
       previous.state = "stopped";
       if (this.shuttingDown) {
+        this.releaseRetiredGeneration(previous);
         await this.removeDirectorySafe(previous.generationDir);
         throw new StreamConflictError("Stream manager is shutting down.");
       }
-      this.scheduleDirectoryCleanup(previous.generationDir);
+      this.scheduleDirectoryCleanup(previous);
 
       const next = await this.launchGeneration(leaseId, request);
 
@@ -307,6 +310,7 @@ export class FfmpegHlsManager {
       this.activeLeases.delete(validLeaseId);
       record.stopping = true;
       record.state = "stopping";
+      this.retainRetiredGeneration(record);
       this.stoppingGenerations.add(record);
       try {
         await this.stopChildProcess(record.child);
@@ -314,7 +318,7 @@ export class FfmpegHlsManager {
         this.stoppingGenerations.delete(record);
       }
       record.state = "stopped";
-      this.scheduleDirectoryCleanup(record.generationDir);
+      this.scheduleDirectoryCleanup(record);
 
       this.logger.info("stream stopped", {
         leaseId: validLeaseId,
@@ -328,10 +332,18 @@ export class FfmpegHlsManager {
 
   status(): StreamStatus[];
   status(leaseId: string): StreamStatus | null;
-  status(leaseId?: string): StreamStatus | StreamStatus[] | null {
+  status(leaseId: string, generationId: string): StreamStatus | null;
+  status(leaseId?: string, generationId?: string): StreamStatus | StreamStatus[] | null {
     if (leaseId !== undefined) {
-      const record = this.activeLeases.get(leaseId);
-      return record ? this.toStatus(record) : null;
+      const active = this.activeLeases.get(leaseId);
+      if (generationId !== undefined) {
+        if (active && active.generationId === generationId) {
+          return this.toStatus(active);
+        }
+        const retired = this.retiredGenerations.get(this.retiredKey(leaseId, generationId));
+        return retired ? this.toStatus(retired) : null;
+      }
+      return active ? this.toStatus(active) : null;
     }
     return [...this.activeLeases.values()].map((record) => this.toStatus(record));
   }
@@ -341,6 +353,7 @@ export class FfmpegHlsManager {
 
     const active = [...this.activeLeases.values()];
     this.activeLeases.clear();
+    this.retiredGenerations.clear();
 
     const starting = [...this.startingGenerations];
     this.startingGenerations.clear();
@@ -641,6 +654,7 @@ export class FfmpegHlsManager {
       record.child.off("error", onError);
       this.activeLeases.delete(record.leaseId);
       record.state = err ? "failed" : "stopped";
+      this.retainRetiredGeneration(record);
 
       let deferCleanupUntilStopped = false;
       if (err) {
@@ -659,7 +673,9 @@ export class FfmpegHlsManager {
             this.stoppingGenerations.delete(record);
             this.inFlightTuners.delete(record.tunerId);
             if (!this.shuttingDown) {
-              this.scheduleDirectoryCleanup(record.generationDir);
+              this.scheduleDirectoryCleanup(record);
+            } else {
+              this.releaseRetiredGeneration(record);
             }
           });
         }
@@ -673,7 +689,7 @@ export class FfmpegHlsManager {
       }
 
       if (!deferCleanupUntilStopped) {
-        this.scheduleDirectoryCleanup(record.generationDir);
+        this.scheduleDirectoryCleanup(record);
       }
       if (this.onUnexpectedExit) {
         try {
@@ -793,17 +809,32 @@ export class FfmpegHlsManager {
     });
   }
 
-  private scheduleDirectoryCleanup(dirPath: string): void {
+  private retiredKey(leaseId: string, generationId: string): string {
+    return `${leaseId}\0${generationId}`;
+  }
+
+  private retainRetiredGeneration(record: ActiveGeneration): void {
+    this.retiredGenerations.set(this.retiredKey(record.leaseId, record.generationId), record);
+  }
+
+  private releaseRetiredGeneration(record: ActiveGeneration): void {
+    this.retiredGenerations.delete(this.retiredKey(record.leaseId, record.generationId));
+  }
+
+  private scheduleDirectoryCleanup(record: ActiveGeneration): void {
+    const retiredKey = this.retiredKey(record.leaseId, record.generationId);
     if (this.shuttingDown || this.cleanupGraceMs === 0) {
-      void this.removeDirectorySafe(dirPath);
+      this.retiredGenerations.delete(retiredKey);
+      void this.removeDirectorySafe(record.generationDir);
       return;
     }
 
     const entry: PendingCleanup = {
-      dirPath,
+      dirPath: record.generationDir,
       timer: this.clock.setTimeout(() => {
         this.pendingCleanups.delete(entry);
-        void this.removeDirectorySafe(dirPath);
+        this.retiredGenerations.delete(retiredKey);
+        void this.removeDirectorySafe(record.generationDir);
       }, this.cleanupGraceMs),
     };
     this.pendingCleanups.add(entry);

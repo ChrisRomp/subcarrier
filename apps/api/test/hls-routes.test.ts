@@ -54,9 +54,15 @@ describe("GET /hls/:leaseId/:generationId/*", () => {
       refreshGuide: async () => emptySnapshot,
     };
     const streamManager: StreamManagerLike = {
-      status: ((leaseId?: string) => {
+      status: ((leaseId?: string, generationId?: string) => {
         if (leaseId !== undefined) {
-          return status && status.leaseId === leaseId ? status : null;
+          if (!status || status.leaseId !== leaseId) {
+            return null;
+          }
+          if (generationId !== undefined && status.generationId !== generationId) {
+            return null;
+          }
+          return status;
         }
         return status ? [status] : [];
       }) as StreamManagerLike["status"],
@@ -136,6 +142,77 @@ describe("GET /hls/:leaseId/:generationId/*", () => {
     expect(seg.headers["cache-control"]).not.toBe("no-store");
     expect(seg.headers["x-content-type-options"]).toBe("nosniff");
     expect(seg.headers["access-control-allow-origin"]).toBeUndefined();
+  });
+
+  it("serves retired old generation assets via exact status(leaseId, generationId) even when a newer generation is active", async () => {
+    const newGenerationDir = path.join(tempRoot, "gen-active-002");
+    await mkdir(path.join(newGenerationDir, "720p"), { recursive: true });
+    await writeFile(path.join(newGenerationDir, "master.m3u8"), "#EXTM3U\n#NEW\n720p/index.m3u8\n");
+    await writeFile(path.join(newGenerationDir, "720p", "seg_00000.ts"), "NEW-TS-BYTES");
+
+    const retiredOld: StreamStatus = {
+      ...activeStatus(),
+      generationId: "gen-active-001",
+      state: "stopped",
+      generationDir,
+    };
+    const activeNew: StreamStatus = {
+      ...activeStatus(),
+      generationId: "gen-active-002",
+      channel: "4.1",
+      state: "running",
+      generationDir: newGenerationDir,
+      masterPlaylistPath: path.join(newGenerationDir, "master.m3u8"),
+    };
+
+    const retiredByGen = new Map<string, StreamStatus>([[retiredOld.generationId, retiredOld]]);
+    const runtime = createRuntimeWithStream(activeNew);
+    runtime.streamManager.status = ((leaseId?: string, generationId?: string) => {
+      if (leaseId !== undefined) {
+        if (generationId !== undefined) {
+          if (activeNew.leaseId === leaseId && activeNew.generationId === generationId) {
+            return activeNew;
+          }
+          const retired = retiredByGen.get(generationId);
+          return retired && retired.leaseId === leaseId ? retired : null;
+        }
+        return activeNew.leaseId === leaseId ? activeNew : null;
+      }
+      return [activeNew];
+    }) as StreamManagerLike["status"];
+
+    app = createApp({ runtime });
+
+    // Old retired generation must still be served with 200 while draining.
+    const oldMaster = await app.inject({
+      method: "GET",
+      url: "/hls/lease-1/gen-active-001/master.m3u8",
+    });
+    expect(oldMaster.statusCode).toBe(200);
+    expect(oldMaster.body).toBe("#EXTM3U\n720p/index.m3u8\n");
+
+    const oldSeg = await app.inject({
+      method: "GET",
+      url: "/hls/lease-1/gen-active-001/720p/seg_00000.ts",
+    });
+    expect(oldSeg.statusCode).toBe(200);
+    expect(oldSeg.body).toBe("FAKE-TS-BYTES");
+
+    // New active generation is also served with 200.
+    const newMaster = await app.inject({
+      method: "GET",
+      url: "/hls/lease-1/gen-active-002/master.m3u8",
+    });
+    expect(newMaster.statusCode).toBe(200);
+    expect(newMaster.body).toBe("#EXTM3U\n#NEW\n720p/index.m3u8\n");
+
+    // Once retired generation is cleaned up, requests for it return 404.
+    retiredByGen.delete(retiredOld.generationId);
+    const cleanedOld = await app.inject({
+      method: "GET",
+      url: "/hls/lease-1/gen-active-001/master.m3u8",
+    });
+    expect(cleanedOld.statusCode).toBe(404);
   });
 
   it("returns 404 for unknown leaseId, stale generationId, or missing HLS file", async () => {
