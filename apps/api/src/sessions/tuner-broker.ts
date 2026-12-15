@@ -4,10 +4,12 @@ import {
   type BrokerClock,
   type BrokerErrorContext,
   type BrokerSnapshot,
+  type ChangeChannelOptions,
   type ChangeChannelResult,
   type ChangeQualityResult,
   type HdhrTranscodeProfile,
   type HeartbeatResult,
+  type LeaseMutationOptions,
   type LeaveResult,
   type StreamDriver,
   type TunerBrokerOptions,
@@ -186,7 +188,11 @@ export class TunerBroker {
     });
   }
 
-  changeChannel(viewerToken: string, rawChannelId: string): Promise<ChangeChannelResult> {
+  changeChannel(
+    viewerToken: string,
+    rawChannelId: string,
+    options?: ChangeChannelOptions,
+  ): Promise<ChangeChannelResult> {
     const channelId = normalizeChannelId(rawChannelId);
     if (channelId === undefined) {
       return Promise.resolve({ ok: false, reason: "invalid" });
@@ -201,13 +207,19 @@ export class TunerBroker {
       if (!lease) {
         return { ok: false, reason: "not_found" };
       }
+      if (options?.expectedLeaseId !== undefined && lease.leaseId !== options.expectedLeaseId) {
+        return { ok: false, reason: "not_found" };
+      }
+      const isController = lease.controllerViewerId === viewer.viewerId;
+      if (options?.controllerOnly === true && !isController) {
+        return { ok: false, reason: "forbidden" };
+      }
 
       viewer.lastHeartbeatAt = this.clock.now();
       this.rescheduleHeartbeatSweep();
 
       if (lease.channelId === channelId) {
-        const role: ViewerRole =
-          lease.controllerViewerId === viewer.viewerId ? "controller" : "follower";
+        const role: ViewerRole = isController ? "controller" : "follower";
         return { ok: true, session: this.toViewerSession(lease, viewer, role) };
       }
 
@@ -218,7 +230,6 @@ export class TunerBroker {
         return { ok: true, session: this.toViewerSession(destination, viewer, role) };
       }
 
-      const isController = lease.controllerViewerId === viewer.viewerId;
       if (!isController) {
         const tunerLookup = await this.findFreeTuner();
         if (!tunerLookup.ok) {
@@ -289,11 +300,14 @@ export class TunerBroker {
     });
   }
 
-  leave(viewerToken: string): Promise<LeaveResult> {
+  leave(viewerToken: string, options?: LeaseMutationOptions): Promise<LeaveResult> {
     return this.enqueue(async () => {
       this.pruneExpiredViewers();
       const viewer = this.viewersByToken.get(viewerToken);
       if (!viewer) {
+        return { ok: false, reason: "not_found" };
+      }
+      if (options?.expectedLeaseId !== undefined && viewer.leaseId !== options.expectedLeaseId) {
         return { ok: false, reason: "not_found" };
       }
       const lease = this.leases.get(viewer.leaseId);
@@ -309,7 +323,7 @@ export class TunerBroker {
     });
   }
 
-  heartbeat(viewerToken: string): Promise<HeartbeatResult> {
+  heartbeat(viewerToken: string, options?: LeaseMutationOptions): Promise<HeartbeatResult> {
     const viewer = this.viewersByToken.get(viewerToken);
     if (!viewer) {
       return Promise.resolve({ ok: false, reason: "not_found" });
@@ -320,6 +334,9 @@ export class TunerBroker {
     }
     const lease = this.leases.get(viewer.leaseId);
     if (!lease) {
+      return Promise.resolve({ ok: false, reason: "not_found" });
+    }
+    if (options?.expectedLeaseId !== undefined && lease.leaseId !== options.expectedLeaseId) {
       return Promise.resolve({ ok: false, reason: "not_found" });
     }
 
@@ -349,7 +366,11 @@ export class TunerBroker {
     });
   }
 
-  changeQuality(viewerToken: string, quality: HdhrTranscodeProfile): Promise<ChangeQualityResult> {
+  changeQuality(
+    viewerToken: string,
+    quality: HdhrTranscodeProfile,
+    options?: LeaseMutationOptions,
+  ): Promise<ChangeQualityResult> {
     if (!isHdhrTranscodeProfile(quality)) {
       return Promise.resolve({ ok: false, reason: "invalid" });
     }
@@ -361,6 +382,9 @@ export class TunerBroker {
       }
       const lease = this.leases.get(viewer.leaseId);
       if (!lease) {
+        return { ok: false, reason: "not_found" };
+      }
+      if (options?.expectedLeaseId !== undefined && lease.leaseId !== options.expectedLeaseId) {
         return { ok: false, reason: "not_found" };
       }
       if (lease.controllerViewerId !== viewer.viewerId) {

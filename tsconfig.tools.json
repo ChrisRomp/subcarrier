@@ -9,6 +9,7 @@
     "vitest.config.ts",
     "playwright.config.ts",
     "apps/api/test/**/*.ts",
+    "apps/web/test/**/*.ts",
     "tests/**/*.ts"
   ]
 }

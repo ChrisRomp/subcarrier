@@ -39,6 +39,7 @@ export interface CatalogService {
   getSnapshot(): CatalogSnapshot;
   getCatalog(options?: { forceRefresh?: boolean }): Promise<CatalogSnapshot>;
   refreshCatalog(): Promise<CatalogSnapshot>;
+  refreshCatalogMetadata(): Promise<CatalogSnapshot>;
   refreshGuide(): Promise<CatalogSnapshot>;
 }
 
@@ -177,6 +178,11 @@ export function createCatalogService(
     async refreshCatalog(): Promise<CatalogSnapshot> {
       await refreshDiscoveryAndLineup();
       await refreshGuideInternal();
+      return buildSnapshot();
+    },
+
+    async refreshCatalogMetadata(): Promise<CatalogSnapshot> {
+      await refreshDiscoveryAndLineup();
       return buildSnapshot();
     },
 

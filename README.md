@@ -42,6 +42,8 @@ docker run --rm -p 127.0.0.1:8080:8080 subcarrier:local
 
 Compose publishes the container's port through `SUBCARRIER_HOST_BIND` and `SUBCARRIER_HOST_PORT`. Copy `.env.example` to `.env`; the example defaults to loopback.
 
+Set `HDHOMERUN_URL` to the tuner's local base URL. The generic `HDHR_TRANSCODE_PROFILE` default is `none`; use `mobile` only for EXTEND hardware that supports the device transcoder. `FAVORITE_CHANNELS` is a comma-separated list of virtual channel numbers that controls Favorites membership (not custom ordering); HDHomeRun lineup favorites are retained as well. Set `TRUST_PROXY=loopback,uniquelocal` for Docker Compose with host-loopback Tailscale Serve: forwarded requests reach the container from the Docker bridge/VM private address, while `SUBCARRIER_HOST_BIND` keeps the published host port on `127.0.0.1` so trusting `uniquelocal` remains scoped to bridge/VM-only ingress rather than public LAN binding. For another reverse-proxy topology, set `TRUST_PROXY` to an explicit proxy IP/CIDR (numeric hop counts are rejected because Fastify 5 does not use them for forwarded host/proto).
+
 On Linux with native Docker, binding directly to a Tailscale IPv4 address can limit the published port to that interface:
 
 ```sh

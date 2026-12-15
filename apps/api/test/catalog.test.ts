@@ -460,4 +460,31 @@ describe("CatalogService", () => {
     expect(recovered.guideUpdatedAt).toBe(nowMs);
     expect(getGuide).toHaveBeenCalledTimes(3);
   });
+
+  it("refreshes device and lineup via refreshCatalogMetadata without calling getGuide", async () => {
+    const nowMs = 1765758600 * 1_000;
+    const { client: fixtureClient } = createFixtureClient({ clock: () => nowMs });
+    const getGuide = vi.fn(() => new Promise<never>(() => {}));
+    const discover = vi.fn(() => fixtureClient.discover());
+    const getLineup = vi.fn(() => fixtureClient.getLineup());
+
+    const service = createCatalogService({
+      client: {
+        discover,
+        getLineup,
+        getGuide,
+        getStatus: () => fixtureClient.getStatus(),
+      },
+      clock: () => nowMs,
+    });
+
+    const snapshot = await service.refreshCatalogMetadata();
+    expect(snapshot.device?.friendlyName).toBe("HDHomeRun FLEX 4K");
+    expect(snapshot.channels).toHaveLength(3);
+    expect(snapshot.catalogUpdatedAt).toBe(nowMs);
+    expect(snapshot.guideStatus).toBe("unavailable");
+    expect(discover).toHaveBeenCalledTimes(1);
+    expect(getLineup).toHaveBeenCalledTimes(1);
+    expect(getGuide).not.toHaveBeenCalled();
+  });
 });

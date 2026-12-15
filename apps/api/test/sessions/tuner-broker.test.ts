@@ -1390,4 +1390,105 @@ describe("TunerBroker", () => {
       process.off("unhandledRejection", onUnhandled);
     }
   });
+
+  it("enforces expectedLeaseId and controllerOnly atomically inside the mutation queue and heartbeat", async () => {
+    const clock = new FakeClock();
+    const driver = new FakeStreamDriver();
+    const broker = new TunerBroker({
+      tunerIds: ["tuner0", "tuner1"],
+      driver,
+      clock,
+    });
+
+    const c = await broker.tune({ channelId: "5.1" });
+    const f = await broker.tune({ channelId: "5.1" });
+    const other = await broker.tune({ channelId: "7.1" });
+    if (!c.ok || !f.ok || !other.ok) {
+      throw new Error("expected tunes to succeed");
+    }
+
+    // Mismatched expectedLeaseId returns not_found across all 4 methods without mutating state
+    expect(
+      await broker.heartbeat(c.session.viewerToken, { expectedLeaseId: other.session.leaseId }),
+    ).toEqual({ ok: false, reason: "not_found" });
+    expect(
+      await broker.changeQuality(c.session.viewerToken, "mobile", {
+        expectedLeaseId: other.session.leaseId,
+      }),
+    ).toEqual({ ok: false, reason: "not_found" });
+    expect(
+      await broker.changeChannel(c.session.viewerToken, "9.1", {
+        expectedLeaseId: other.session.leaseId,
+        controllerOnly: true,
+      }),
+    ).toEqual({ ok: false, reason: "not_found" });
+    expect(
+      await broker.leave(f.session.viewerToken, { expectedLeaseId: other.session.leaseId }),
+    ).toEqual({ ok: false, reason: "not_found" });
+    expect(broker.getSession(f.session.viewerToken)?.leaseId).toBe(c.session.leaseId);
+
+    // Follower changeChannel with controllerOnly: true is rejected with forbidden (inactive, active, or same channel)
+    expect(
+      await broker.changeChannel(f.session.viewerToken, "9.1", {
+        expectedLeaseId: f.session.leaseId,
+        controllerOnly: true,
+      }),
+    ).toEqual({ ok: false, reason: "forbidden" });
+    expect(
+      await broker.changeChannel(f.session.viewerToken, "7.1", {
+        expectedLeaseId: f.session.leaseId,
+        controllerOnly: true,
+      }),
+    ).toEqual({ ok: false, reason: "forbidden" });
+    expect(
+      await broker.changeChannel(f.session.viewerToken, "5.1", {
+        expectedLeaseId: f.session.leaseId,
+        controllerOnly: true,
+      }),
+    ).toEqual({ ok: false, reason: "forbidden" });
+    expect(driver.startCalls).toHaveLength(2);
+    expect(driver.retuneCalls).toHaveLength(0);
+    expect(broker.getSession(f.session.viewerToken)?.leaseId).toBe(c.session.leaseId);
+
+    // Queued TOCTOU test: controller switches to active channel 7.1 (moving to other.leaseId as follower)
+    // while a second changeChannel for old leaseId is queued right behind it -> must fail with not_found
+    let releaseFirstRetune!: () => void;
+    driver.onRetune = () =>
+      new Promise<void>((resolve) => {
+        releaseFirstRetune = resolve;
+      });
+    const slowQuality = broker.changeQuality(c.session.viewerToken, "mobile", {
+      expectedLeaseId: c.session.leaseId,
+    });
+    const switchToOther = broker.changeChannel(c.session.viewerToken, "7.1", {
+      expectedLeaseId: c.session.leaseId,
+      controllerOnly: true,
+    });
+    const staleOldLeaseCall = broker.changeChannel(c.session.viewerToken, "9.1", {
+      expectedLeaseId: c.session.leaseId,
+      controllerOnly: true,
+    });
+    const staleOldLeaseLeave = broker.leave(c.session.viewerToken, {
+      expectedLeaseId: c.session.leaseId,
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    releaseFirstRetune();
+    driver.onRetune = undefined;
+
+    const [qRes, swRes, staleChRes, staleLeaveRes] = await Promise.all([
+      slowQuality,
+      switchToOther,
+      staleOldLeaseCall,
+      staleOldLeaseLeave,
+    ]);
+    expect(qRes.ok).toBe(true);
+    expect(swRes.ok).toBe(true);
+    expect(staleChRes).toEqual({ ok: false, reason: "not_found" });
+    expect(staleLeaveRes).toEqual({ ok: false, reason: "not_found" });
+    expect(broker.getSession(c.session.viewerToken)?.leaseId).toBe(other.session.leaseId);
+
+    broker.dispose();
+  });
 });

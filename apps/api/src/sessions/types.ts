@@ -89,6 +89,14 @@ export interface TuneRequest {
   readonly quality?: HdhrTranscodeProfile;
 }
 
+export interface LeaseMutationOptions {
+  readonly expectedLeaseId?: string;
+}
+
+export interface ChangeChannelOptions extends LeaseMutationOptions {
+  readonly controllerOnly?: boolean;
+}
+
 export interface ViewerSession {
   readonly leaseId: string;
   readonly tunerId: string;
@@ -112,7 +120,7 @@ export type ChangeChannelResult =
   | { readonly ok: true; readonly session: ViewerSession }
   | {
       readonly ok: false;
-      readonly reason: "not_found" | "busy" | "invalid" | "unavailable" | "stream_error";
+      readonly reason: "not_found" | "forbidden" | "busy" | "invalid" | "unavailable" | "stream_error";
     };
 
 export type LeaveResult =

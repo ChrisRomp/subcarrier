@@ -3,6 +3,11 @@ import { fileURLToPath } from "node:url";
 import type { FastifyInstance } from "fastify";
 import { buildApp } from "./app.js";
 import { loadServerConfig } from "./config.js";
+import {
+  createRuntimeFromEnv,
+  parseTrustProxy,
+  type AppRuntime,
+} from "./runtime.js";
 
 const SHUTDOWN_SIGNALS = ["SIGTERM", "SIGINT"] as const;
 
@@ -11,15 +16,39 @@ export interface SignalTarget {
   off(signal: (typeof SHUTDOWN_SIGNALS)[number], listener: () => void): unknown;
 }
 
+export interface ClosableRuntime {
+  close(): Promise<void>;
+}
+
 export interface StartServerOptions {
   app?: FastifyInstance;
+  runtime?: AppRuntime | ClosableRuntime | null;
   env?: NodeJS.ProcessEnv;
   signalTarget?: SignalTarget;
 }
 
-function reportError(app: FastifyInstance, env: NodeJS.ProcessEnv, error: unknown) {
-  app.log.error(error);
-  if (env.NODE_ENV !== "production") {
+function isAppRuntime(
+  runtime: AppRuntime | ClosableRuntime | null | undefined,
+): runtime is AppRuntime {
+  return (
+    runtime !== null &&
+    runtime !== undefined &&
+    "catalog" in runtime &&
+    "broker" in runtime &&
+    "hdhrClient" in runtime &&
+    "streamManager" in runtime
+  );
+}
+
+function reportError(
+  app: FastifyInstance | undefined,
+  env: NodeJS.ProcessEnv,
+  error: unknown,
+) {
+  if (app) {
+    app.log.error(error);
+  }
+  if (!app || env.NODE_ENV !== "production") {
     console.error(error);
   }
 }
@@ -28,8 +57,20 @@ export async function startServer(
   options: StartServerOptions = {},
 ): Promise<FastifyInstance | undefined> {
   const env = options.env ?? process.env;
-  const app = options.app ?? buildApp();
   const signalTarget = options.signalTarget ?? process;
+
+  let runtime: ClosableRuntime | null = options.runtime ?? null;
+  let app: FastifyInstance | undefined = options.app;
+  let runtimeClosed = false;
+  let appOwnsRuntime = false;
+
+  const closeRuntimeOnce = async () => {
+    if (runtimeClosed || !runtime) {
+      return;
+    }
+    runtimeClosed = true;
+    await runtime.close();
+  };
 
   let closing = false;
   const detachSignals = () => {
@@ -43,26 +84,61 @@ export async function startServer(
     }
     closing = true;
     detachSignals();
-    void app.close().catch((error: unknown) => {
-      reportError(app, env, error);
-      process.exitCode = 1;
-    });
+    const targetApp = app;
+    void (async () => {
+      try {
+        if (targetApp) {
+          await targetApp.close();
+        }
+        await closeRuntimeOnce();
+      } catch (error: unknown) {
+        reportError(targetApp, env, error);
+        process.exitCode = 1;
+      }
+    })();
   };
-
-  app.addHook("onClose", async () => {
-    detachSignals();
-  });
 
   try {
     const { host, port } = loadServerConfig(env);
+    if (!app) {
+      let appRuntime: AppRuntime | null;
+      if (options.runtime !== undefined) {
+        runtime = options.runtime;
+        appRuntime = isAppRuntime(options.runtime) ? options.runtime : null;
+      } else {
+        const createdRuntime = createRuntimeFromEnv(env);
+        runtime = createdRuntime;
+        appRuntime = createdRuntime;
+      }
+      app = buildApp({
+        runtime: appRuntime,
+        trustProxy: parseTrustProxy(env.TRUST_PROXY),
+        logger: env.NODE_ENV === "production",
+      });
+      appOwnsRuntime = appRuntime !== null;
+    }
+
+    app.addHook("onClose", async () => {
+      detachSignals();
+      if (appOwnsRuntime) {
+        runtimeClosed = true;
+      } else {
+        await closeRuntimeOnce();
+      }
+    });
+
     await app.listen({ host, port });
     for (const signal of SHUTDOWN_SIGNALS) {
       signalTarget.on(signal, onShutdownSignal);
     }
     return app;
   } catch (error) {
-    detachSignals();
     reportError(app, env, error);
+    detachSignals();
+    if (app) {
+      await app.close().catch(() => {});
+    }
+    await closeRuntimeOnce().catch(() => {});
     process.exitCode = 1;
     return undefined;
   }

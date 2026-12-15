@@ -1,32 +1,878 @@
 import { existsSync } from "node:fs";
+import { open, realpath, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import fastifyStatic from "@fastify/static";
-import Fastify from "fastify";
+import Fastify, {
+  type FastifyInstance,
+  type FastifyReply,
+  type FastifyRequest,
+} from "fastify";
 import { z } from "zod";
+import type { AppRuntime, TrustProxyConfig } from "./runtime.js";
+import {
+  HDHR_TRANSCODE_PROFILES,
+  type ViewerSession,
+} from "./sessions/index.js";
 
 const healthResponseSchema = z.object({
   status: z.literal("ok"),
   service: z.literal("subcarrier"),
 });
 
+const CHANNEL_ID_RE = /^[0-9]+(?:\.[0-9]+)?$/;
+const LEASE_ID_PARAM_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
+const GENERATION_ID_PARAM_RE = /^gen-[a-zA-Z0-9_-]{1,120}$/;
+const HLS_SEGMENT_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
+
+const watchRequestSchema = z
+  .object({
+    channelId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(32)
+      .regex(CHANNEL_ID_RE, "Invalid channelId format"),
+    quality: z.enum(HDHR_TRANSCODE_PROFILES).optional(),
+  })
+  .strict();
+
+const leaseIdParamsSchema = z.object({
+  leaseId: z.string().regex(LEASE_ID_PARAM_RE, "Invalid leaseId"),
+});
+
+const changeChannelRequestSchema = z
+  .object({
+    channelId: z
+      .string()
+      .trim()
+      .min(1)
+      .max(32)
+      .regex(CHANNEL_ID_RE, "Invalid channelId format"),
+  })
+  .strict();
+
+const changeQualityRequestSchema = z
+  .object({
+    quality: z.enum(HDHR_TRANSCODE_PROFILES),
+  })
+  .strict();
+
+export interface CreateAppOptions {
+  runtime?: AppRuntime | null;
+  trustProxy?: TrustProxyConfig;
+  logger?: boolean;
+  webRoot?: string;
+}
+
+const LOG_REDACT_PATHS = [
+  "req.headers.authorization",
+  "req.headers.cookie",
+  "*.viewerToken",
+  "*.token",
+  "*.viewerId",
+  "*.deviceAuth",
+  "*.DeviceAuth",
+];
+
+function sendError(
+  reply: FastifyReply,
+  statusCode: number,
+  code: string,
+  message: string,
+) {
+  return reply.code(statusCode).send({ error: { code, message } });
+}
+
+function requireRuntime(
+  runtime: AppRuntime | null,
+  reply: FastifyReply,
+): AppRuntime | null {
+  if (!runtime) {
+    void sendError(
+      reply,
+      503,
+      "service_unconfigured",
+      "HDHOMERUN_URL is not configured",
+    );
+    return null;
+  }
+  return runtime;
+}
+
+function syncBrokerTunerIds(runtime: AppRuntime, tunerCount: number | undefined) {
+  if (
+    tunerCount !== undefined &&
+    tunerCount > 0 &&
+    runtime.broker.getSnapshot().tunerIds.length === 0
+  ) {
+    const ids = Array.from({ length: tunerCount }, (_, i) => `tuner${i}`);
+    runtime.broker.setTunerIds(ids);
+  }
+}
+
+function buildHlsUrl(leaseId: string, generation: string): string {
+  return `/hls/${encodeURIComponent(leaseId)}/${encodeURIComponent(generation)}/master.m3u8`;
+}
+
+function extractBearerToken(request: FastifyRequest): string | null {
+  const header = request.headers.authorization;
+  if (typeof header !== "string") {
+    return null;
+  }
+  const match = /^Bearer\s+(\S+)$/i.exec(header.trim());
+  if (!match) {
+    return null;
+  }
+  const token = match[1];
+  if (!token || token.length > 256) {
+    return null;
+  }
+  return token;
+}
+
+type BrokerFailureReason =
+  | "invalid"
+  | "busy"
+  | "unavailable"
+  | "stream_error"
+  | "not_found"
+  | "forbidden";
+
+function sendBrokerError(reply: FastifyReply, reason: BrokerFailureReason) {
+  switch (reason) {
+    case "invalid":
+      return sendError(reply, 400, "invalid_request", "Invalid stream request");
+    case "forbidden":
+      return sendError(
+        reply,
+        403,
+        "forbidden",
+        "Only the session controller can perform this action",
+      );
+    case "not_found":
+      return sendError(reply, 404, "session_not_found", "Watch session not found");
+    case "busy":
+      return sendError(reply, 409, "tuner_busy", "All tuners are currently busy");
+    case "stream_error":
+      return sendError(reply, 502, "stream_error", "Failed to start or retune stream");
+    case "unavailable":
+      return sendError(
+        reply,
+        503,
+        "tuner_unavailable",
+        "Tuner status is currently unavailable",
+      );
+  }
+}
+
+async function validateChannelInCatalog(
+  runtime: AppRuntime,
+  channelId: string,
+  reply: FastifyReply,
+): Promise<boolean> {
+  let snapshot;
+  try {
+    snapshot = await runtime.catalog.getCatalog();
+  } catch {
+    void sendError(
+      reply,
+      503,
+      "upstream_unavailable",
+      "Unable to validate channel against catalog",
+    );
+    return false;
+  }
+  syncBrokerTunerIds(runtime, snapshot.device?.tunerCount);
+
+  const channel = snapshot.channels.find((ch) => ch.guideNumber === channelId);
+  if (!channel) {
+    void sendError(reply, 404, "channel_not_found", "Channel not found in catalog");
+    return false;
+  }
+  if (channel.drm) {
+    void sendError(
+      reply,
+      422,
+      "drm_unsupported",
+      "DRM-protected channels are not supported",
+    );
+    return false;
+  }
+  return true;
+}
+
+function buildSessionResponse(
+  runtime: AppRuntime,
+  session: ViewerSession,
+  options: { includeToken: boolean },
+) {
+  const lease = runtime.broker
+    .getSnapshot()
+    .leases.find((entry) => entry.leaseId === session.leaseId);
+  const streamStatus = runtime.streamManager.status(session.leaseId);
+
+  if (options.includeToken) {
+    return {
+      leaseId: session.leaseId,
+      tunerId: session.tunerId,
+      channelId: session.channelId,
+      ...(session.quality !== undefined ? { quality: session.quality } : {}),
+      generation: session.generation,
+      role: session.role,
+      hlsUrl: buildHlsUrl(session.leaseId, session.generation),
+      token: session.viewerToken,
+      heartbeatIntervalMs: runtime.heartbeatIntervalMs,
+      viewerCount: lease?.viewerIds.length ?? 1,
+    };
+  }
+
+  return {
+    leaseId: session.leaseId,
+    tunerId: session.tunerId,
+    channelId: session.channelId,
+    ...(session.quality !== undefined ? { quality: session.quality } : {}),
+    generation: session.generation,
+    role: session.role,
+    hlsUrl: buildHlsUrl(session.leaseId, session.generation),
+    heartbeatIntervalMs: runtime.heartbeatIntervalMs,
+    viewerCount: lease?.viewerIds.length ?? 1,
+    inGracePeriod: lease?.inGracePeriod ?? false,
+    streamState: streamStatus?.state ?? null,
+  };
+}
+
+const EMPTIBLE_JSON_ROUTE_RE = /^\/api\/watch\/[^/]+\/(?:heartbeat|leave)$/;
+
+function isEmptyBodyRequest(request: FastifyRequest): boolean {
+  if (request.headers["transfer-encoding"] !== undefined) {
+    return false;
+  }
+  const contentLength = request.headers["content-length"];
+  return contentLength === undefined || contentLength.trim() === "0";
+}
+
+function isJsonContentType(raw: string | undefined): boolean {
+  if (!raw) {
+    return false;
+  }
+  const mediaType = raw.split(";", 1)[0]?.trim().toLowerCase();
+  return mediaType === "application/json";
+}
+
+function normalizeHostForProtocol(host: string, protocol: string): string {
+  const lower = host.trim().toLowerCase();
+  if (protocol === "http:" && lower.endsWith(":80")) {
+    return lower.slice(0, -3);
+  }
+  if (protocol === "https:" && lower.endsWith(":443")) {
+    return lower.slice(0, -4);
+  }
+  return lower;
+}
+
+function isSameOriginUrl(
+  candidateUrl: string,
+  expectedProtocol: string,
+  expectedHost: string,
+): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(candidateUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return false;
+  }
+  if (parsed.protocol !== expectedProtocol) {
+    return false;
+  }
+  const originHost = normalizeHostForProtocol(parsed.host, parsed.protocol);
+  const requestHost = normalizeHostForProtocol(expectedHost, expectedProtocol);
+  return originHost === requestHost;
+}
+
+function validateHlsRelativePath(rawWildcard: string, rawUrl: string): string | null {
+  // Reject encoded traversal or backslash attempts in raw URL before normalization.
+  const lowerUrl = rawUrl.split("?", 1)[0]?.toLowerCase() ?? "";
+  if (
+    lowerUrl.includes("%2e") ||
+    lowerUrl.includes("%2f") ||
+    lowerUrl.includes("%5c") ||
+    lowerUrl.includes("%00") ||
+    lowerUrl.includes("\\")
+  ) {
+    return null;
+  }
+
+  if (
+    !rawWildcard ||
+    rawWildcard.includes("\0") ||
+    rawWildcard.includes("\\") ||
+    rawWildcard.startsWith("/")
+  ) {
+    return null;
+  }
+
+  const segments = rawWildcard.split("/");
+  if (segments.length === 0 || segments.length > 3) {
+    return null;
+  }
+  for (const segment of segments) {
+    if (segment === "" || segment === "." || segment === ".." || !HLS_SEGMENT_RE.test(segment)) {
+      return null;
+    }
+  }
+
+  const ext = path.extname(segments[segments.length - 1] ?? "").toLowerCase();
+  if (ext !== ".m3u8" && ext !== ".ts") {
+    return null;
+  }
+
+  return segments.join("/");
+}
+
 export function resolveWebRoot(moduleUrl: string = import.meta.url): string {
   const moduleDir = path.dirname(fileURLToPath(moduleUrl));
   return path.resolve(moduleDir, "../../web/dist");
 }
 
-export function buildApp() {
-  const app = Fastify({ logger: process.env.NODE_ENV === "production" });
+export function createApp(options: CreateAppOptions = {}): FastifyInstance {
+  const runtime = options.runtime ?? null;
+  const trustProxy = options.trustProxy ?? false;
+  const enableLogger = options.logger ?? process.env.NODE_ENV === "production";
+
+  const app = Fastify({
+    logger: enableLogger
+      ? {
+          redact: {
+            paths: LOG_REDACT_PATHS,
+            censor: "[REDACTED]",
+          },
+        }
+      : false,
+    trustProxy,
+    bodyLimit: 16 * 1024,
+  });
+
+  if (runtime) {
+    app.addHook("onClose", async () => {
+      await runtime.close();
+    });
+  }
+
+  app.setErrorHandler((error, request, reply) => {
+    const statusCode =
+      typeof error === "object" &&
+      error !== null &&
+      "statusCode" in error &&
+      typeof (error as { statusCode?: unknown }).statusCode === "number"
+        ? (error as { statusCode: number }).statusCode
+        : 500;
+
+    if (statusCode === 413) {
+      return sendError(reply, 413, "payload_too_large", "Request payload too large");
+    }
+    if (statusCode === 415) {
+      return sendError(reply, 415, "unsupported_media_type", "Unsupported media type");
+    }
+    if (statusCode === 400) {
+      return sendError(reply, 400, "invalid_request", "Invalid request");
+    }
+    if (statusCode >= 400 && statusCode < 500) {
+      return sendError(reply, statusCode, "request_error", "Request failed");
+    }
+
+    request.log.error(error);
+    return sendError(reply, 500, "internal_error", "Internal server error");
+  });
+
+  // CSRF & JSON Content-Type protection for mutating /api/* routes.
+  app.addHook("onRequest", async (request, reply) => {
+    const method = request.method.toUpperCase();
+    if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
+      return;
+    }
+    if (!request.url.startsWith("/api/")) {
+      return;
+    }
+
+    const pathname = request.url.split("?", 1)[0] ?? "";
+    const contentType = request.headers["content-type"];
+    const allowEmptyBody =
+      EMPTIBLE_JSON_ROUTE_RE.test(pathname) &&
+      contentType === undefined &&
+      isEmptyBodyRequest(request);
+
+    if (!allowEmptyBody && !isJsonContentType(contentType)) {
+      return sendError(
+        reply,
+        415,
+        "unsupported_media_type",
+        "Content-Type must be application/json",
+      );
+    }
+
+    const secFetchSite = request.headers["sec-fetch-site"];
+    if (typeof secFetchSite === "string" && secFetchSite.toLowerCase() === "cross-site") {
+      return sendError(reply, 403, "csrf_rejected", "Cross-site request rejected");
+    }
+
+    const origin = request.headers.origin;
+    const referer = request.headers.referer;
+    if (typeof origin === "string" || typeof referer === "string") {
+      const expectedHost = request.host.trim();
+      if (!expectedHost) {
+        return sendError(reply, 403, "csrf_rejected", "Missing Host header");
+      }
+      const expectedProtocol = `${request.protocol.toLowerCase()}:`;
+      const source = typeof origin === "string" ? origin : referer!;
+      if (!isSameOriginUrl(source, expectedProtocol, expectedHost)) {
+        return sendError(reply, 403, "csrf_rejected", "Cross-origin request rejected");
+      }
+    }
+  });
 
   app.get("/api/health", async () =>
     healthResponseSchema.parse({ status: "ok", service: "subcarrier" }),
   );
 
-  const webRoot = resolveWebRoot();
+  app.get("/api/health/live", async () =>
+    healthResponseSchema.parse({ status: "ok", service: "subcarrier" }),
+  );
+
+  app.get("/api/health/ready", async (_request, reply) => {
+    if (!runtime) {
+      return reply.code(503).send({
+        status: "not_ready",
+        service: "subcarrier",
+        reason: "unconfigured",
+      });
+    }
+    try {
+      let snapshot = runtime.catalog.getSnapshot();
+      if (!snapshot.device) {
+        snapshot = await runtime.catalog.refreshCatalogMetadata();
+      }
+      if (!snapshot.device) {
+        return reply.code(503).send({
+          status: "not_ready",
+          service: "subcarrier",
+          reason: "upstream_unavailable",
+        });
+      }
+      return reply.code(200).send({
+        status: "ready",
+        service: "subcarrier",
+        device: {
+          friendlyName: snapshot.device.friendlyName,
+          modelNumber: snapshot.device.modelNumber,
+          tunerCount: snapshot.device.tunerCount,
+        },
+      });
+    } catch {
+      return reply.code(503).send({
+        status: "not_ready",
+        service: "subcarrier",
+        reason: "upstream_unavailable",
+      });
+    }
+  });
+
+  app.get("/api/channels", async (_request, reply) => {
+    const active = requireRuntime(runtime, reply);
+    if (!active) {
+      return;
+    }
+    try {
+      const snapshot = await active.catalog.getCatalog();
+      syncBrokerTunerIds(active, snapshot.device?.tunerCount);
+      return reply.code(200).send({
+        device: snapshot.device,
+        channels: snapshot.channels.map((ch) => ({
+          channelId: ch.guideNumber,
+          guideNumber: ch.guideNumber,
+          guideName: ch.guideName,
+          affiliate: ch.affiliate,
+          imageUrl: ch.imageUrl,
+          videoCodec: ch.videoCodec,
+          audioCodec: ch.audioCodec,
+          hd: ch.hd,
+          favorite: ch.favorite,
+          drm: ch.drm,
+          current: ch.current,
+          next: ch.next,
+        })),
+        catalogUpdatedAt: snapshot.catalogUpdatedAt,
+        guideUpdatedAt: snapshot.guideUpdatedAt,
+        guideStatus: snapshot.guideStatus,
+        guideError: snapshot.guideError,
+      });
+    } catch {
+      return sendError(
+        reply,
+        503,
+        "upstream_unavailable",
+        "Unable to load channel catalog",
+      );
+    }
+  });
+
+  app.get("/api/tuners", async (_request, reply) => {
+    const active = requireRuntime(runtime, reply);
+    if (!active) {
+      return;
+    }
+    try {
+      const hwStatuses = await active.hdhrClient.getStatus();
+      const brokerSnapshot = active.broker.getSnapshot();
+
+      const hwByTuner = new Map(hwStatuses.map((s) => [s.resource, s]));
+      const leaseByTuner = new Map(
+        brokerSnapshot.leases.map((lease) => [lease.tunerId, lease]),
+      );
+
+      const tunerIdSet = new Set<string>(brokerSnapshot.tunerIds);
+      for (const hw of hwStatuses) {
+        tunerIdSet.add(hw.resource);
+      }
+
+      const summary = {
+        total: 0,
+        idle: 0,
+        leased: 0,
+        grace: 0,
+        external: 0,
+      };
+
+      const tuners = [...tunerIdSet].map((tunerId) => {
+        const hw = hwByTuner.get(tunerId);
+        const lease = leaseByTuner.get(tunerId);
+        summary.total += 1;
+
+        if (lease) {
+          const state = lease.inGracePeriod ? "grace" : "leased";
+          summary[state] += 1;
+          return {
+            tunerId,
+            state,
+            channelId: lease.channelId,
+            channelName: hw?.channelName ?? null,
+            viewerCount: lease.viewerIds.length,
+            quality: lease.quality ?? null,
+            signalStrengthPercent: hw?.signalStrengthPercent ?? null,
+            signalQualityPercent: hw?.signalQualityPercent ?? null,
+            symbolQualityPercent: hw?.symbolQualityPercent ?? null,
+          };
+        }
+
+        if (hw?.busy) {
+          summary.external += 1;
+          return {
+            tunerId,
+            state: "external" as const,
+            channelId: hw.channelNumber,
+            channelName: hw.channelName,
+            viewerCount: 0,
+            quality: null,
+            signalStrengthPercent: hw.signalStrengthPercent,
+            signalQualityPercent: hw.signalQualityPercent,
+            symbolQualityPercent: hw.symbolQualityPercent,
+          };
+        }
+
+        summary.idle += 1;
+        return {
+          tunerId,
+          state: "idle" as const,
+          channelId: null,
+          channelName: null,
+          viewerCount: 0,
+          quality: null,
+          signalStrengthPercent: hw?.signalStrengthPercent ?? null,
+          signalQualityPercent: hw?.signalQualityPercent ?? null,
+          symbolQualityPercent: hw?.symbolQualityPercent ?? null,
+        };
+      });
+
+      return reply.code(200).send({ tuners, summary });
+    } catch {
+      return sendError(
+        reply,
+        503,
+        "upstream_unavailable",
+        "Unable to query tuner status",
+      );
+    }
+  });
+
+  app.post("/api/watch", async (request, reply) => {
+    const active = requireRuntime(runtime, reply);
+    if (!active) {
+      return;
+    }
+
+    const parsed = watchRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return sendError(reply, 400, "invalid_request", "Invalid watch request payload");
+    }
+
+    const { channelId, quality } = parsed.data;
+    const valid = await validateChannelInCatalog(active, channelId, reply);
+    if (!valid) {
+      return;
+    }
+
+    const result = await active.broker.tune({
+      channelId,
+      ...(quality !== undefined ? { quality } : {}),
+    });
+    if (!result.ok) {
+      return sendBrokerError(reply, result.reason);
+    }
+
+    return reply.code(200).send(
+      buildSessionResponse(active, result.session, { includeToken: true }),
+    );
+  });
+
+  app.post("/api/watch/:leaseId/heartbeat", async (request, reply) => {
+    const active = requireRuntime(runtime, reply);
+    if (!active) {
+      return;
+    }
+
+    const params = leaseIdParamsSchema.safeParse(request.params);
+    if (!params.success) {
+      return sendError(reply, 400, "invalid_request", "Invalid leaseId");
+    }
+
+    const token = extractBearerToken(request);
+    if (!token) {
+      return sendError(reply, 401, "unauthorized", "Missing or invalid Bearer token");
+    }
+
+    const result = await active.broker.heartbeat(token, {
+      expectedLeaseId: params.data.leaseId,
+    });
+    if (!result.ok) {
+      return sendBrokerError(reply, result.reason);
+    }
+
+    return reply.code(200).send(
+      buildSessionResponse(active, result.session, { includeToken: false }),
+    );
+  });
+
+  app.post("/api/watch/:leaseId/leave", async (request, reply) => {
+    const active = requireRuntime(runtime, reply);
+    if (!active) {
+      return;
+    }
+
+    const params = leaseIdParamsSchema.safeParse(request.params);
+    if (!params.success) {
+      return sendError(reply, 400, "invalid_request", "Invalid leaseId");
+    }
+
+    const token = extractBearerToken(request);
+    if (!token) {
+      return sendError(reply, 401, "unauthorized", "Missing or invalid Bearer token");
+    }
+
+    const result = await active.broker.leave(token, {
+      expectedLeaseId: params.data.leaseId,
+    });
+    if (!result.ok) {
+      return sendBrokerError(reply, result.reason);
+    }
+
+    return reply.code(200).send({ ok: true, leaseId: params.data.leaseId });
+  });
+
+  app.post("/api/watch/:leaseId/channel", async (request, reply) => {
+    const active = requireRuntime(runtime, reply);
+    if (!active) {
+      return;
+    }
+
+    const params = leaseIdParamsSchema.safeParse(request.params);
+    if (!params.success) {
+      return sendError(reply, 400, "invalid_request", "Invalid leaseId");
+    }
+
+    const token = extractBearerToken(request);
+    if (!token) {
+      return sendError(reply, 401, "unauthorized", "Missing or invalid Bearer token");
+    }
+
+    const current = active.broker.getSession(token);
+    if (!current || current.leaseId !== params.data.leaseId) {
+      return sendError(reply, 404, "session_not_found", "Watch session not found");
+    }
+
+    if (current.role !== "controller") {
+      return sendBrokerError(reply, "forbidden");
+    }
+
+    const parsed = changeChannelRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return sendError(reply, 400, "invalid_request", "Invalid channel change payload");
+    }
+
+    const valid = await validateChannelInCatalog(active, parsed.data.channelId, reply);
+    if (!valid) {
+      return;
+    }
+
+    const result = await active.broker.changeChannel(token, parsed.data.channelId, {
+      expectedLeaseId: params.data.leaseId,
+      controllerOnly: true,
+    });
+    if (!result.ok) {
+      return sendBrokerError(reply, result.reason);
+    }
+
+    return reply.code(200).send(
+      buildSessionResponse(active, result.session, { includeToken: false }),
+    );
+  });
+
+  app.post("/api/watch/:leaseId/quality", async (request, reply) => {
+    const active = requireRuntime(runtime, reply);
+    if (!active) {
+      return;
+    }
+
+    const params = leaseIdParamsSchema.safeParse(request.params);
+    if (!params.success) {
+      return sendError(reply, 400, "invalid_request", "Invalid leaseId");
+    }
+
+    const token = extractBearerToken(request);
+    if (!token) {
+      return sendError(reply, 401, "unauthorized", "Missing or invalid Bearer token");
+    }
+
+    const parsed = changeQualityRequestSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return sendError(reply, 400, "invalid_request", "Invalid quality change payload");
+    }
+
+    const result = await active.broker.changeQuality(token, parsed.data.quality, {
+      expectedLeaseId: params.data.leaseId,
+    });
+    if (!result.ok) {
+      return sendBrokerError(reply, result.reason);
+    }
+
+    return reply.code(200).send(
+      buildSessionResponse(active, result.session, { includeToken: false }),
+    );
+  });
+
+  // v1 HLS assets use anonymous capability URLs: leaseId (UUID) and generationId
+  // are unguessable and never exposed in /api/tuners or other enumeration APIs.
+  // Separate HLS auth headers/cookies are intentionally omitted in v1 to keep
+  // hls.js and native HLS playback simple.
+  app.get("/hls/:leaseId/:generationId/*", async (request, reply) => {
+    const active = requireRuntime(runtime, reply);
+    if (!active) {
+      return;
+    }
+
+    const params = request.params as {
+      leaseId?: string;
+      generationId?: string;
+      "*"?: string;
+    };
+    const leaseId = params.leaseId ?? "";
+    const generationId = params.generationId ?? "";
+    const wildcard = params["*"] ?? "";
+
+    if (!LEASE_ID_PARAM_RE.test(leaseId) || !GENERATION_ID_PARAM_RE.test(generationId)) {
+      return sendError(reply, 400, "invalid_path", "Invalid HLS path parameters");
+    }
+
+    const safeRelativePath = validateHlsRelativePath(wildcard, request.url);
+    if (!safeRelativePath) {
+      return sendError(reply, 400, "invalid_path", "Invalid HLS file path");
+    }
+
+    const streamStatus = active.streamManager.status(leaseId);
+    if (!streamStatus || streamStatus.generationId !== generationId) {
+      return sendError(reply, 404, "not_found", "Active HLS generation not found");
+    }
+
+    const resolvedRoot = path.resolve(streamStatus.generationDir);
+    const candidatePath = path.resolve(resolvedRoot, safeRelativePath);
+    const relative = path.relative(resolvedRoot, candidatePath);
+    if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
+      return sendError(reply, 400, "invalid_path", "HLS path escapes generation directory");
+    }
+
+    let realRoot: string;
+    let realTarget: string;
+    try {
+      [realRoot, realTarget] = await Promise.all([
+        realpath(resolvedRoot),
+        realpath(candidatePath),
+      ]);
+    } catch {
+      return sendError(reply, 404, "not_found", "HLS asset not found");
+    }
+
+    const realRelative = path.relative(realRoot, realTarget);
+    if (!realRelative || realRelative.startsWith("..") || path.isAbsolute(realRelative)) {
+      return sendError(reply, 403, "forbidden", "HLS path escapes generation directory");
+    }
+
+    let handle: FileHandle;
+    try {
+      handle = await open(realTarget, "r");
+    } catch {
+      return sendError(reply, 404, "not_found", "HLS asset not found");
+    }
+
+    try {
+      const info = await handle.stat();
+      if (!info.isFile()) {
+        await handle.close().catch(() => {});
+        return sendError(reply, 404, "not_found", "HLS asset not found");
+      }
+    } catch {
+      await handle.close().catch(() => {});
+      return sendError(reply, 404, "not_found", "HLS asset not found");
+    }
+
+    const ext = path.extname(safeRelativePath).toLowerCase();
+    reply.header("x-content-type-options", "nosniff");
+    if (ext === ".m3u8") {
+      reply.type("application/vnd.apple.mpegurl; charset=utf-8");
+      reply.header("cache-control", "no-store");
+    } else {
+      reply.type("video/mp2t");
+      reply.header("cache-control", "private, max-age=30, immutable");
+    }
+
+    try {
+      return reply.send(handle.createReadStream({ autoClose: true }));
+    } catch {
+      await handle.close().catch(() => {});
+      return sendError(reply, 500, "internal_error", "Internal server error");
+    }
+  });
+
+  const webRoot = options.webRoot ?? resolveWebRoot();
   if (existsSync(webRoot)) {
     void app.register(fastifyStatic, { root: webRoot, prefix: "/" });
     app.get("/", async (_request, reply) => reply.sendFile("index.html"));
   }
 
   return app;
+}
+
+export function buildApp(options: CreateAppOptions = {}): FastifyInstance {
+  return createApp(options);
 }
