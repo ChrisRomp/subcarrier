@@ -1,0 +1,26 @@
+[
+  {
+    "GuideNumber": "4.1",
+    "GuideName": "WEXA-HD",
+    "VideoCodec": "MPEG2",
+    "AudioCodec": "AC3",
+    "HD": 1,
+    "Favorite": 1,
+    "DRM": 0,
+    "URL": "http://hdhr.example.test:5004/auto/v4.1"
+  },
+  {
+    "GuideNumber": "7.1",
+    "GuideName": "WEXB-HD",
+    "VideoCodec": "H264",
+    "AudioCodec": "AC3",
+    "HD": 1,
+    "URL": "http://hdhr.example.test:5004/auto/v7.1"
+  },
+  {
+    "GuideNumber": "11.2",
+    "GuideName": "WEXC-SD",
+    "DRM": 1,
+    "URL": "http://hdhr.example.test:5004/auto/v11.2"
+  }
+]

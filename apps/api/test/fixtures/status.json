@@ -1,0 +1,24 @@
+[
+  {
+    "Resource": "tuner0",
+    "VctNumber": "4.1",
+    "VctName": "WEXA-HD",
+    "Frequency": 503000000,
+    "SignalStrengthPercent": 92,
+    "SignalQualityPercent": 100,
+    "SymbolQualityPercent": 100,
+    "NetworkRate": 14500000,
+    "TargetIP": "198.51.100.10"
+  },
+  {
+    "Resource": "tuner1"
+  },
+  {
+    "Resource": "tuner2",
+    "Frequency": 557000000,
+    "SignalStrengthPercent": 78,
+    "SignalQualityPercent": 85,
+    "SymbolQualityPercent": 100,
+    "TargetIP": "198.51.100.20"
+  }
+]

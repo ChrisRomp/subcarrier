@@ -1,12 +1,179 @@
 import { z } from "zod";
+import { HDHR_TRANSCODE_PROFILES, type HdhrTranscodeProfile } from "./sessions/types.js";
 
 const serverConfigSchema = z.object({
   HOST: z.string().trim().min(1).default("0.0.0.0"),
   PORT: z.coerce.number().int().min(1).max(65_535).default(8080),
 });
 
-export function loadServerConfig(env: NodeJS.ProcessEnv = process.env) {
+const CHANNEL_NUMBER_RE = /^[0-9]+(?:\.[0-9]+)?$/;
+
+function createHttpOriginUrlSchema(fieldName: string) {
+  return z
+    .string({ error: `${fieldName} is required` })
+    .trim()
+    .min(1, `${fieldName} must not be empty`)
+    .superRefine((value, ctx) => {
+      if (/\s/.test(value)) {
+        ctx.addIssue({
+          code: "custom",
+          message: `${fieldName} must not contain whitespace`,
+        });
+        return;
+      }
+
+      let parsed: URL;
+      try {
+        parsed = new URL(value);
+      } catch {
+        ctx.addIssue({
+          code: "custom",
+          message: `${fieldName} must be a valid http or https URL`,
+        });
+        return;
+      }
+
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        ctx.addIssue({
+          code: "custom",
+          message: `${fieldName} must be a valid http or https URL`,
+        });
+        return;
+      }
+      if (!parsed.hostname) {
+        ctx.addIssue({
+          code: "custom",
+          message: `${fieldName} must include a hostname`,
+        });
+        return;
+      }
+      if (parsed.username !== "" || parsed.password !== "") {
+        ctx.addIssue({
+          code: "custom",
+          message: `${fieldName} must not include credentials`,
+        });
+        return;
+      }
+      if (parsed.pathname !== "" && parsed.pathname !== "/") {
+        ctx.addIssue({
+          code: "custom",
+          message: `${fieldName} must not include a path`,
+        });
+        return;
+      }
+      if (
+        parsed.search !== "" ||
+        parsed.hash !== "" ||
+        value.includes("?") ||
+        value.includes("#")
+      ) {
+        ctx.addIssue({
+          code: "custom",
+          message: `${fieldName} must not include a query string or fragment`,
+        });
+      }
+    })
+    .transform((value) => new URL(value).origin);
+}
+
+const favoriteChannelsSchema = z
+  .string()
+  .default("")
+  .superRefine((raw, ctx) => {
+    for (const part of raw.split(",")) {
+      const channel = part.trim();
+      if (channel.length > 0 && !CHANNEL_NUMBER_RE.test(channel)) {
+        ctx.addIssue({
+          code: "custom",
+          message: `FAVORITE_CHANNELS contains invalid channel number: ${channel}`,
+        });
+      }
+    }
+  })
+  .transform((raw) => {
+    const seen = new Set<string>();
+    const result: string[] = [];
+    for (const part of raw.split(",")) {
+      const channel = part.trim();
+      if (channel.length > 0 && !seen.has(channel)) {
+        seen.add(channel);
+        result.push(channel);
+      }
+    }
+    return result;
+  });
+
+const appConfigSchema = serverConfigSchema
+  .extend({
+    HDHOMERUN_URL: createHttpOriginUrlSchema("HDHOMERUN_URL"),
+    HDHR_API_BASE_URL: createHttpOriginUrlSchema("HDHR_API_BASE_URL").default(
+      "https://api.hdhomerun.com",
+    ),
+    HDHR_REQUEST_TIMEOUT_MS: z.coerce.number().int().min(100).max(60_000).default(5_000),
+    // Configurable stream open/readiness timeout (routed to streaming manager readinessTimeoutMs).
+    STREAM_OPEN_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(15_000),
+    GUIDE_REFRESH_INTERVAL_MS: z.coerce.number().int().min(10_000).default(900_000),
+    FAVORITE_CHANNELS: favoriteChannelsSchema,
+    HLS_ROOT: z.string().trim().min(1).default("/tmp/subcarrier/hls"),
+    STREAM_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().min(1_000).default(15_000),
+    STREAM_IDLE_TIMEOUT_MS: z.coerce.number().int().min(1_000).default(30_000),
+    STREAM_IDLE_GRACE_MS: z.coerce.number().int().min(0).default(5_000),
+    HDHR_TRANSCODE_PROFILE: z.enum(HDHR_TRANSCODE_PROFILES).default("none"),
+    FFMPEG_BIN: z.string().trim().min(1).default("ffmpeg"),
+  })
+  .superRefine((data, ctx) => {
+    if (data.STREAM_IDLE_TIMEOUT_MS <= data.STREAM_HEARTBEAT_INTERVAL_MS) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["STREAM_IDLE_TIMEOUT_MS"],
+        message: "STREAM_IDLE_TIMEOUT_MS must be greater than STREAM_HEARTBEAT_INTERVAL_MS",
+      });
+    }
+  });
+
+export interface ServerConfig {
+  host: string;
+  port: number;
+}
+
+export interface AppConfig extends ServerConfig {
+  hdhomerunUrl: string;
+  hdhrApiBaseUrl: string;
+  hdhrRequestTimeoutMs: number;
+  streamOpenTimeoutMs: number;
+  guideRefreshIntervalMs: number;
+  favoriteChannels: string[];
+  hlsRoot: string;
+  streamHeartbeatIntervalMs: number;
+  streamIdleTimeoutMs: number;
+  streamIdleGraceMs: number;
+  hdhrTranscodeProfile: HdhrTranscodeProfile;
+  ffmpegBin: string;
+}
+
+export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const config = serverConfigSchema.parse(env);
 
   return { host: config.HOST, port: config.PORT };
+}
+
+export function loadAppConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
+  const config = appConfigSchema.parse(env);
+
+  return {
+    host: config.HOST,
+    port: config.PORT,
+    hdhomerunUrl: config.HDHOMERUN_URL,
+    hdhrApiBaseUrl: config.HDHR_API_BASE_URL,
+    hdhrRequestTimeoutMs: config.HDHR_REQUEST_TIMEOUT_MS,
+    streamOpenTimeoutMs: config.STREAM_OPEN_TIMEOUT_MS,
+    guideRefreshIntervalMs: config.GUIDE_REFRESH_INTERVAL_MS,
+    favoriteChannels: config.FAVORITE_CHANNELS,
+    hlsRoot: config.HLS_ROOT,
+    streamHeartbeatIntervalMs: config.STREAM_HEARTBEAT_INTERVAL_MS,
+    streamIdleTimeoutMs: config.STREAM_IDLE_TIMEOUT_MS,
+    streamIdleGraceMs: config.STREAM_IDLE_GRACE_MS,
+    hdhrTranscodeProfile: config.HDHR_TRANSCODE_PROFILE,
+    ffmpegBin: config.FFMPEG_BIN,
+  };
 }

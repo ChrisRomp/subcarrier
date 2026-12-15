@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { loadServerConfig } from "../src/config.js";
+import { loadAppConfig, loadServerConfig } from "../src/config.js";
+import { HDHR_TRANSCODE_PROFILES } from "../src/sessions/types.js";
 
 describe("server configuration", () => {
   it("binds all container interfaces by default", () => {
@@ -9,5 +10,193 @@ describe("server configuration", () => {
   it("rejects an empty or whitespace-only HOST", () => {
     expect(() => loadServerConfig({ HOST: "" })).toThrow();
     expect(() => loadServerConfig({ HOST: "   " })).toThrow();
+  });
+});
+
+describe("app runtime configuration", () => {
+  it("requires HDHOMERUN_URL when loading full app config", () => {
+    expect(() => loadAppConfig({})).toThrow(/HDHOMERUN_URL/i);
+    expect(() => loadAppConfig({ HDHOMERUN_URL: "   " })).toThrow();
+    expect(() => loadAppConfig({ HDHOMERUN_URL: "ftp://hdhr.example.test" })).toThrow();
+  });
+
+  it("loads defaults for all runtime fields when HDHOMERUN_URL is valid", () => {
+    const config = loadAppConfig({
+      HDHOMERUN_URL: "http://hdhr.example.test/",
+    });
+
+    expect(config).toEqual({
+      host: "0.0.0.0",
+      port: 8080,
+      hdhomerunUrl: "http://hdhr.example.test",
+      hdhrApiBaseUrl: "https://api.hdhomerun.com",
+      hdhrRequestTimeoutMs: 5_000,
+      streamOpenTimeoutMs: 15_000,
+      guideRefreshIntervalMs: 900_000,
+      favoriteChannels: [],
+      hlsRoot: "/tmp/subcarrier/hls",
+      streamHeartbeatIntervalMs: 15_000,
+      streamIdleTimeoutMs: 30_000,
+      streamIdleGraceMs: 5_000,
+      hdhrTranscodeProfile: "none",
+      ffmpegBin: "ffmpeg",
+    });
+  });
+
+  it("parses custom runtime overrides and deduplicates favorites CSV", () => {
+    const config = loadAppConfig({
+      HOST: "127.0.0.1",
+      PORT: "9090",
+      HDHOMERUN_URL: "https://tuner.example.test:5004/",
+      HDHR_API_BASE_URL: "https://guide.example.test/",
+      HDHR_REQUEST_TIMEOUT_MS: "2500",
+      STREAM_OPEN_TIMEOUT_MS: "8000",
+      GUIDE_REFRESH_INTERVAL_MS: "60000",
+      FAVORITE_CHANNELS: " 4.1, 7.1, , 4.1 , 11.2 ",
+      HLS_ROOT: "/var/tmp/subcarrier-hls",
+      STREAM_HEARTBEAT_INTERVAL_MS: "10000",
+      STREAM_IDLE_TIMEOUT_MS: "30000",
+      STREAM_IDLE_GRACE_MS: "2500",
+      HDHR_TRANSCODE_PROFILE: "mobile",
+      FFMPEG_BIN: "/usr/local/bin/ffmpeg",
+    });
+
+    expect(config).toEqual({
+      host: "127.0.0.1",
+      port: 9090,
+      hdhomerunUrl: "https://tuner.example.test:5004",
+      hdhrApiBaseUrl: "https://guide.example.test",
+      hdhrRequestTimeoutMs: 2_500,
+      streamOpenTimeoutMs: 8_000,
+      guideRefreshIntervalMs: 60_000,
+      favoriteChannels: ["4.1", "7.1", "11.2"],
+      hlsRoot: "/var/tmp/subcarrier-hls",
+      streamHeartbeatIntervalMs: 10_000,
+      streamIdleTimeoutMs: 30_000,
+      streamIdleGraceMs: 2_500,
+      hdhrTranscodeProfile: "mobile",
+      ffmpegBin: "/usr/local/bin/ffmpeg",
+    });
+  });
+
+  it("rejects idle timeout shorter than or equal to heartbeat interval", () => {
+    expect(() =>
+      loadAppConfig({
+        HDHOMERUN_URL: "http://hdhr.example.test",
+        STREAM_HEARTBEAT_INTERVAL_MS: "20000",
+        STREAM_IDLE_TIMEOUT_MS: "15000",
+      }),
+    ).toThrow(/STREAM_IDLE_TIMEOUT_MS/i);
+    expect(() =>
+      loadAppConfig({
+        HDHOMERUN_URL: "http://hdhr.example.test",
+        STREAM_HEARTBEAT_INTERVAL_MS: "15000",
+        STREAM_IDLE_TIMEOUT_MS: "15000",
+      }),
+    ).toThrow(/STREAM_IDLE_TIMEOUT_MS/i);
+  });
+
+  it("rejects HDHOMERUN_URL and HDHR_API_BASE_URL with paths, credentials, query, or fragment", () => {
+    const badUrls = [
+      "http://hdhr.example.test/subpath",
+      "http://hdhr.example.test/api/v1/",
+      "http://user:pass@hdhr.example.test",
+      "http://user@hdhr.example.test",
+      "http://hdhr.example.test?foo=bar",
+      "http://hdhr.example.test?",
+      "http://hdhr.example.test#section",
+      "http://hdhr.example.test#",
+      "http://hdhr.example.test/ extra",
+    ];
+    for (const badUrl of badUrls) {
+      expect(() => loadAppConfig({ HDHOMERUN_URL: badUrl })).toThrow(/HDHOMERUN_URL/i);
+      expect(() =>
+        loadAppConfig({
+          HDHOMERUN_URL: "http://hdhr.example.test",
+          HDHR_API_BASE_URL: badUrl,
+        }),
+      ).toThrow(/HDHR_API_BASE_URL/i);
+    }
+  });
+
+  it("rejects malformed favorite channel formats in FAVORITE_CHANNELS", () => {
+    const badFavorites = [
+      "4.1, invalid",
+      "4..1",
+      "auto",
+      "-4.1",
+      "4.1.2",
+      "v4.1",
+    ];
+    for (const raw of badFavorites) {
+      expect(() =>
+        loadAppConfig({
+          HDHOMERUN_URL: "http://hdhr.example.test",
+          FAVORITE_CHANNELS: raw,
+        }),
+      ).toThrow(/FAVORITE_CHANNELS/i);
+    }
+
+    const valid = loadAppConfig({
+      HDHOMERUN_URL: "http://hdhr.example.test",
+      FAVORITE_CHANNELS: " 2, 4.1, 2, 11.2 ",
+    });
+    expect(valid.favoriteChannels).toEqual(["2", "4.1", "11.2"]);
+  });
+
+  it("rejects empty HLS_ROOT or FFMPEG_BIN", () => {
+    expect(() =>
+      loadAppConfig({
+        HDHOMERUN_URL: "http://hdhr.example.test",
+        HLS_ROOT: "   ",
+      }),
+    ).toThrow();
+    expect(() =>
+      loadAppConfig({
+        HDHOMERUN_URL: "http://hdhr.example.test",
+        FFMPEG_BIN: "",
+      }),
+    ).toThrow();
+  });
+
+  it("validates STREAM_IDLE_GRACE_MS as a non-negative integer", () => {
+    const immediate = loadAppConfig({
+      HDHOMERUN_URL: "http://hdhr.example.test",
+      STREAM_IDLE_GRACE_MS: "0",
+    });
+    expect(immediate.streamIdleGraceMs).toBe(0);
+
+    expect(() =>
+      loadAppConfig({
+        HDHOMERUN_URL: "http://hdhr.example.test",
+        STREAM_IDLE_GRACE_MS: "-1",
+      }),
+    ).toThrow(/STREAM_IDLE_GRACE_MS/i);
+    expect(() =>
+      loadAppConfig({
+        HDHOMERUN_URL: "http://hdhr.example.test",
+        STREAM_IDLE_GRACE_MS: "12.5",
+      }),
+    ).toThrow(/STREAM_IDLE_GRACE_MS/i);
+  });
+
+  it("accepts documented HDHR_TRANSCODE_PROFILE values and rejects invalid profiles", () => {
+    for (const profile of HDHR_TRANSCODE_PROFILES) {
+      const config = loadAppConfig({
+        HDHOMERUN_URL: "http://hdhr.example.test",
+        HDHR_TRANSCODE_PROFILE: profile,
+      });
+      expect(config.hdhrTranscodeProfile).toBe(profile);
+    }
+
+    const badProfiles = ["", "   ", "high", "auto", "internet1080", " mobile "];
+    for (const bad of badProfiles) {
+      expect(() =>
+        loadAppConfig({
+          HDHOMERUN_URL: "http://hdhr.example.test",
+          HDHR_TRANSCODE_PROFILE: bad,
+        }),
+      ).toThrow(/HDHR_TRANSCODE_PROFILE/i);
+    }
   });
 });

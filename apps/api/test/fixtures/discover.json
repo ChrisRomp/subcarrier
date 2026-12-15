@@ -1,0 +1,10 @@
+{
+  "FriendlyName": "HDHomeRun FLEX 4K",
+  "ModelNumber": "HDFX-4K",
+  "FirmwareName": "hdhomerun_dvr_atsc3",
+  "FirmwareVersion": "20260101",
+  "DeviceID": "10A0B0C0",
+  "BaseURL": "http://hdhr.example.test",
+  "LineupURL": "http://hdhr.example.test/lineup.json",
+  "TunerCount": 4
+}

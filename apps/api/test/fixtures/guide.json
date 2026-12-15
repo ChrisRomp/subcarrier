@@ -1,0 +1,53 @@
+[
+  {
+    "GuideNumber": "4.1",
+    "GuideName": "WEXA-HD",
+    "Affiliate": "EXA",
+    "ImageURL": "https://img.hdhomerun.com/channels/US10001.png",
+    "Guide": [
+      {
+        "StartTime": 1765753200,
+        "EndTime": 1765756800,
+        "Title": "Earlier Show",
+        "Synopsis": "Already finished.",
+        "ImageURL": "https://img.hdhomerun.com/titles/C10000.jpg"
+      },
+      {
+        "StartTime": 1765756800,
+        "EndTime": 1765760400,
+        "Title": "Evening News",
+        "EpisodeNumber": "S2026E12",
+        "EpisodeTitle": "Regional Headlines",
+        "Synopsis": "Top stories across the area.",
+        "OriginalAirdate": 1765756800,
+        "ImageURL": "https://img.hdhomerun.com/titles/C10001.jpg",
+        "Filter": ["News"]
+      },
+      {
+        "StartTime": 1765760400,
+        "EndTime": 1765764000,
+        "Title": "Prime Documentary",
+        "EpisodeTitle": "Radio Waves",
+        "Synopsis": "History of over-the-air broadcasting.",
+        "ImageURL": "http://img.hdhomerun.com/titles/insecure.jpg",
+        "Filter": ["Documentary"]
+      }
+    ]
+  },
+  {
+    "GuideNumber": "7.1",
+    "GuideName": "WEXB-HD",
+    "Affiliate": "EXB",
+    "ImageURL": "https://img.hdhomerun.com.evil.example/channels/spoof.png",
+    "Guide": [
+      {
+        "StartTime": 1765760400,
+        "EndTime": 1765764000,
+        "Title": "Late Drama",
+        "Synopsis": "Starts later tonight.",
+        "OriginalAirdate": -141829440,
+        "ImageURL": "https://evil.example/poster.jpg"
+      }
+    ]
+  }
+]
