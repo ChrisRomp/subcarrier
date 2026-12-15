@@ -1,3 +1,5 @@
+import type { QualityOption } from "../player/quality.js";
+
 export interface DeviceInfo {
   friendlyName: string;
   modelNumber: string;
@@ -79,7 +81,7 @@ export interface WatchSession {
   leaseId: string;
   tunerId: string;
   channelId: string;
-  quality?: string;
+  quality?: QualityOption;
   generation: string;
   role: ViewerRole;
   hlsUrl: string;

@@ -10,8 +10,8 @@ import {
   type ChangeChannelOptions,
   type ChangeChannelResult,
   type ChangeQualityResult,
-  type HdhrTranscodeProfile,
   type HeartbeatResult,
+  type HlsVariant,
   type LeaseMutationOptions,
   type LeaveResult,
   type TuneRequest,
@@ -148,7 +148,7 @@ export interface TunerBrokerLike {
   ): Promise<ChangeChannelResult>;
   changeQuality(
     viewerToken: string,
-    quality: HdhrTranscodeProfile,
+    quality: HlsVariant,
     options?: LeaseMutationOptions,
   ): Promise<ChangeQualityResult>;
   leave(viewerToken: string, options?: LeaseMutationOptions): Promise<LeaveResult>;

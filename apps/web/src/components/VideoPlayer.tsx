@@ -111,6 +111,8 @@ export function VideoPlayer({
 
   const currentProgram = channel?.current ?? null;
   const nextProgram = channel?.next ?? null;
+  const isFollower = session?.role === "follower";
+  const qualityDisabled = isTuning || isFollower;
 
   return (
     <section className="player-section" aria-label="Live TV player">
@@ -135,7 +137,7 @@ export function VideoPlayer({
 
         {isTuning && (
           <div className="video-overlay" role="status" aria-live="polite">
-            <p className="video-overlay-title">Tuning channel…</p>
+            <p className="video-overlay-title">Tuning stream…</p>
           </div>
         )}
 
@@ -199,6 +201,12 @@ export function VideoPlayer({
                   type="button"
                   className={`quality-btn${quality === option ? " quality-btn--active" : ""}`}
                   aria-pressed={quality === option}
+                  disabled={qualityDisabled}
+                  title={
+                    isFollower
+                      ? "Only the session controller can change video quality"
+                      : undefined
+                  }
                   onClick={() => onQualityChange(option)}
                 >
                   {option}

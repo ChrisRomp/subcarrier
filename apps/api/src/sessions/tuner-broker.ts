@@ -1,14 +1,15 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import {
-  isHdhrTranscodeProfile,
+  DEFAULT_HLS_VARIANT,
+  isHlsVariant,
   type BrokerClock,
   type BrokerErrorContext,
   type BrokerSnapshot,
   type ChangeChannelOptions,
   type ChangeChannelResult,
   type ChangeQualityResult,
-  type HdhrTranscodeProfile,
   type HeartbeatResult,
+  type HlsVariant,
   type LeaseMutationOptions,
   type LeaveResult,
   type StreamDriver,
@@ -51,7 +52,7 @@ interface InternalLease {
   readonly leaseId: string;
   readonly tunerId: string;
   channelId: string;
-  quality?: HdhrTranscodeProfile;
+  quality: HlsVariant;
   generation: string;
   controllerViewerId: string | null;
   readonly viewerIds: string[];
@@ -115,10 +116,10 @@ export class TunerBroker {
     if (channelId === undefined) {
       return Promise.resolve({ ok: false, reason: "invalid" });
     }
-    if (request.quality !== undefined && !isHdhrTranscodeProfile(request.quality)) {
+    if (request.quality !== undefined && !isHlsVariant(request.quality)) {
       return Promise.resolve({ ok: false, reason: "invalid" });
     }
-    const quality = request.quality;
+    const quality: HlsVariant = request.quality ?? DEFAULT_HLS_VARIANT;
 
     return this.enqueue(async () => {
       this.pruneExpiredViewers();
@@ -158,7 +159,7 @@ export class TunerBroker {
           leaseId,
           tunerId,
           channelId,
-          ...(quality !== undefined ? { quality } : {}),
+          quality,
         });
         generation = started.generation;
       } catch (error) {
@@ -174,7 +175,7 @@ export class TunerBroker {
         leaseId,
         tunerId,
         channelId,
-        ...(quality !== undefined ? { quality } : {}),
+        quality,
         generation,
         controllerViewerId: viewerId,
         viewerIds: [viewerId],
@@ -211,6 +212,9 @@ export class TunerBroker {
   ): Promise<ChangeChannelResult> {
     const channelId = normalizeChannelId(rawChannelId);
     if (channelId === undefined) {
+      return Promise.resolve({ ok: false, reason: "invalid" });
+    }
+    if (options?.quality !== undefined && !isHlsVariant(options.quality)) {
       return Promise.resolve({ ok: false, reason: "invalid" });
     }
     return this.enqueue(async () => {
@@ -256,6 +260,7 @@ export class TunerBroker {
           return { ok: false, reason: tunerLookup.reason };
         }
         const { tunerId } = tunerLookup;
+        const targetQuality: HlsVariant = options?.quality ?? DEFAULT_HLS_VARIANT;
 
         const newLeaseId = this.createId();
         let generation: string;
@@ -264,6 +269,7 @@ export class TunerBroker {
             leaseId: newLeaseId,
             tunerId,
             channelId,
+            quality: targetQuality,
           });
           generation = started.generation;
         } catch (error) {
@@ -273,7 +279,13 @@ export class TunerBroker {
 
         if (this.isViewerExpired(viewer, this.clock.now())) {
           this.pruneExpiredViewers();
-          await this.reclaimStartedDestination(newLeaseId, tunerId, channelId, generation);
+          await this.reclaimStartedDestination(
+            newLeaseId,
+            tunerId,
+            channelId,
+            targetQuality,
+            generation,
+          );
           return { ok: false, reason: "not_found" };
         }
 
@@ -282,6 +294,7 @@ export class TunerBroker {
           leaseId: newLeaseId,
           tunerId,
           channelId,
+          quality: targetQuality,
           generation,
           controllerViewerId: viewer.viewerId,
           viewerIds: [viewer.viewerId],
@@ -299,13 +312,14 @@ export class TunerBroker {
         };
       }
 
+      const targetQuality: HlsVariant = options?.quality ?? lease.quality;
       let generation: string;
       try {
         const retuned = await this.driver.retune({
           leaseId: lease.leaseId,
           tunerId: lease.tunerId,
           channelId,
-          ...(lease.quality !== undefined ? { quality: lease.quality } : {}),
+          quality: targetQuality,
           previousGeneration: lease.generation,
         });
         generation = retuned.generation;
@@ -320,6 +334,7 @@ export class TunerBroker {
       }
 
       lease.channelId = channelId;
+      lease.quality = targetQuality;
       lease.generation = generation;
       if (this.isViewerExpired(viewer, this.clock.now())) {
         this.pruneExpiredViewers();
@@ -417,10 +432,10 @@ export class TunerBroker {
 
   changeQuality(
     viewerToken: string,
-    quality: HdhrTranscodeProfile,
+    quality: HlsVariant,
     options?: LeaseMutationOptions,
   ): Promise<ChangeQualityResult> {
-    if (!isHdhrTranscodeProfile(quality)) {
+    if (!isHlsVariant(quality)) {
       return Promise.resolve({ ok: false, reason: "invalid" });
     }
     return this.enqueue(async () => {
@@ -442,6 +457,13 @@ export class TunerBroker {
 
       viewer.lastHeartbeatAt = this.clock.now();
       this.rescheduleHeartbeatSweep();
+
+      if (lease.quality === quality) {
+        return {
+          ok: true,
+          session: this.toViewerSession(lease, viewer, "controller"),
+        };
+      }
 
       let generation: string;
       try {
@@ -504,7 +526,7 @@ export class TunerBroker {
           leaseId: lease.leaseId,
           tunerId: lease.tunerId,
           channelId: lease.channelId,
-          ...(lease.quality !== undefined ? { quality: lease.quality } : {}),
+          quality: lease.quality,
           generation: lease.generation,
           controllerViewerId: this.getEffectiveControllerId(lease, liveViewerIds),
           viewerIds: liveViewerIds,
@@ -702,6 +724,7 @@ export class TunerBroker {
     leaseId: string,
     tunerId: string,
     channelId: string,
+    quality: HlsVariant,
     generation: string,
   ): Promise<void> {
     try {
@@ -720,6 +743,7 @@ export class TunerBroker {
         leaseId,
         tunerId,
         channelId,
+        quality,
         generation,
         controllerViewerId: null,
         viewerIds: [],
@@ -877,7 +901,7 @@ export class TunerBroker {
       leaseId: lease.leaseId,
       tunerId: lease.tunerId,
       channelId: lease.channelId,
-      ...(lease.quality !== undefined ? { quality: lease.quality } : {}),
+      quality: lease.quality,
       generation: lease.generation,
       viewerId: viewer.viewerId,
       viewerToken: viewer.viewerToken,

@@ -1,5 +1,5 @@
 import path from "node:path";
-import { HLS_VARIANTS, type FsHelpers } from "./types.js";
+import { DEFAULT_HLS_VARIANT, type FsHelpers, type HlsVariant } from "./types.js";
 
 const SAFE_SEGMENT_NAME_RE = /^[a-zA-Z0-9._-]+\.ts$/;
 
@@ -30,7 +30,12 @@ export function extractFirstSegmentName(playlistContent: string): string | null 
 export async function checkGenerationReady(
   generationDir: string,
   fsHelpers: FsHelpers,
+  variants: readonly HlsVariant[] = [DEFAULT_HLS_VARIANT],
 ): Promise<boolean> {
+  if (variants.length === 0) {
+    return false;
+  }
+
   let masterContent: string;
   try {
     masterContent = await fsHelpers.readFile(path.join(generationDir, "master.m3u8"), "utf8");
@@ -42,7 +47,7 @@ export async function checkGenerationReady(
     return false;
   }
 
-  for (const variant of HLS_VARIANTS) {
+  for (const variant of variants) {
     if (!masterContent.includes(`${variant}/index.m3u8`)) {
       return false;
     }

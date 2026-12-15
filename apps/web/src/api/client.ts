@@ -1,3 +1,4 @@
+import type { QualityOption } from "../player/quality.js";
 import type {
   ApiErrorPayload,
   ChannelsResponse,
@@ -47,7 +48,7 @@ export function formatApiError(
       if (code === "csrf_rejected") {
         return "Request blocked by origin security check. Check your reverse proxy or origin configuration.";
       }
-      return "Only the active viewer controlling this tuner can change its channel.";
+      return "Only the active viewer controlling this tuner can change its channel or quality.";
     default:
       return (
         fallbackMessage?.trim() ||
@@ -59,7 +60,7 @@ export function formatApiError(
 export interface ApiClient {
   getChannels(): Promise<ChannelsResponse>;
   getTuners(): Promise<TunersResponse>;
-  startWatch(channelId: string, quality?: string): Promise<WatchSession>;
+  startWatch(channelId: string, quality?: QualityOption): Promise<WatchSession>;
   heartbeat(
     leaseId: string,
     token: string,
@@ -69,6 +70,12 @@ export interface ApiClient {
     leaseId: string,
     token: string,
     channelId: string,
+    quality?: QualityOption,
+  ): Promise<HeartbeatResponse>;
+  changeControllerQuality(
+    leaseId: string,
+    token: string,
+    quality: QualityOption,
   ): Promise<HeartbeatResponse>;
   leave(
     leaseId: string,
@@ -78,6 +85,7 @@ export interface ApiClient {
   switchChannel(
     currentSession: WatchSession | null,
     targetChannelId: string,
+    quality?: QualityOption,
   ): Promise<WatchSession>;
 }
 
@@ -165,10 +173,21 @@ export function createApiClient(fetchImpl: typeof fetch = fetch): ApiClient {
       );
     },
 
-    changeControllerChannel(leaseId, token, channelId) {
+    changeControllerChannel(leaseId, token, channelId, quality) {
       return postJson<HeartbeatResponse>(
         `/api/watch/${encodeURIComponent(leaseId)}/channel`,
-        { channelId },
+        {
+          channelId,
+          ...(quality !== undefined ? { quality } : {}),
+        },
+        { token },
+      );
+    },
+
+    changeControllerQuality(leaseId, token, quality) {
+      return postJson<HeartbeatResponse>(
+        `/api/watch/${encodeURIComponent(leaseId)}/quality`,
+        { quality },
         { token },
       );
     },
@@ -181,9 +200,9 @@ export function createApiClient(fetchImpl: typeof fetch = fetch): ApiClient {
       );
     },
 
-    async switchChannel(currentSession, targetChannelId) {
+    async switchChannel(currentSession, targetChannelId, quality) {
       if (!currentSession) {
-        return client.startWatch(targetChannelId);
+        return client.startWatch(targetChannelId, quality);
       }
 
       if (currentSession.role === "controller") {
@@ -191,6 +210,7 @@ export function createApiClient(fetchImpl: typeof fetch = fetch): ApiClient {
           currentSession.leaseId,
           currentSession.token,
           targetChannelId,
+          quality,
         );
         return {
           ...updated,
@@ -199,7 +219,7 @@ export function createApiClient(fetchImpl: typeof fetch = fetch): ApiClient {
       }
 
       // Follower: create new session; caller leaves the old session only after accepting the switch.
-      return client.startWatch(targetChannelId);
+      return client.startWatch(targetChannelId, quality);
     },
   };
 

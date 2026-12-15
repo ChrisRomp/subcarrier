@@ -19,7 +19,7 @@ import {
   type TrustProxyConfig,
 } from "./runtime.js";
 import {
-  HDHR_TRANSCODE_PROFILES,
+  HLS_VARIANTS,
   type ViewerSession,
 } from "./sessions/index.js";
 
@@ -41,7 +41,7 @@ const watchRequestSchema = z
       .min(1)
       .max(32)
       .regex(CHANNEL_ID_RE, "Invalid channelId format"),
-    quality: z.enum(HDHR_TRANSCODE_PROFILES).optional(),
+    quality: z.enum(HLS_VARIANTS).optional(),
   })
   .strict();
 
@@ -57,12 +57,13 @@ const changeChannelRequestSchema = z
       .min(1)
       .max(32)
       .regex(CHANNEL_ID_RE, "Invalid channelId format"),
+    quality: z.enum(HLS_VARIANTS).optional(),
   })
   .strict();
 
 const changeQualityRequestSchema = z
   .object({
-    quality: z.enum(HDHR_TRANSCODE_PROFILES),
+    quality: z.enum(HLS_VARIANTS),
   })
   .strict();
 
@@ -274,7 +275,7 @@ function buildSessionResponse(
       leaseId: session.leaseId,
       tunerId: session.tunerId,
       channelId: session.channelId,
-      ...(session.quality !== undefined ? { quality: session.quality } : {}),
+      quality: session.quality,
       generation: session.generation,
       role: session.role,
       hlsUrl: buildHlsUrl(session.leaseId, session.generation),
@@ -288,7 +289,7 @@ function buildSessionResponse(
     leaseId: session.leaseId,
     tunerId: session.tunerId,
     channelId: session.channelId,
-    ...(session.quality !== undefined ? { quality: session.quality } : {}),
+    quality: session.quality,
     generation: session.generation,
     role: session.role,
     hlsUrl: buildHlsUrl(session.leaseId, session.generation),
@@ -900,6 +901,7 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
     const result = await active.broker.changeChannel(token, parsed.data.channelId, {
       expectedLeaseId: params.data.leaseId,
       controllerOnly: true,
+      ...(parsed.data.quality !== undefined ? { quality: parsed.data.quality } : {}),
     });
     if (!result.ok) {
       return sendBrokerError(reply, result.reason);

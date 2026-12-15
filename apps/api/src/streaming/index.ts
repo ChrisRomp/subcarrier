@@ -1,5 +1,6 @@
 export {
   DEFAULT_HLS_OUTPUT_ROOT,
+  DEFAULT_HLS_VARIANT,
   HLS_VARIANTS,
   buildFfmpegHlsArgs,
   buildTunerStreamUrl,
@@ -7,6 +8,7 @@ export {
   redactSensitiveText,
   resolveGenerationDir,
   validateChannel,
+  validateHlsVariants,
   validateLeaseId,
   validateTranscodeProfile,
   validateTunerId,
@@ -14,6 +16,7 @@ export {
   type BuildTunerStreamUrlInput,
   type BuiltTunerStreamUrl,
   type CreateGenerationIdOptions,
+  type HlsVariantSpec,
   type RedactContext,
 } from "./ffmpeg-command.js";
 export { FfmpegHlsManager, createFfmpegHlsManager } from "./ffmpeg-hls-manager.js";
@@ -29,6 +32,7 @@ export {
   StreamValidationError,
   TRANSCODE_PROFILES,
   isHdhrTranscodeProfile,
+  isHlsVariant,
   type ChildProcessLike,
   type Clock,
   type ConfirmedStreamStopEvent,

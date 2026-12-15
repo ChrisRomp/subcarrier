@@ -232,6 +232,60 @@ describe("createApiClient", () => {
     });
   });
 
+  it("sends POST /api/watch/:leaseId/quality with Bearer token and quality payload", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      jsonResponse({
+        leaseId: "lease-1",
+        tunerId: "tuner0",
+        channelId: "5.1",
+        quality: "360p",
+        generation: "gen-2",
+        role: "controller",
+        hlsUrl: "/hls/lease-1/gen-2/master.m3u8",
+        heartbeatIntervalMs: 5000,
+        viewerCount: 1,
+        inGracePeriod: false,
+        streamState: "running",
+      }),
+    );
+
+    const client = createApiClient(fetchMock);
+    const updated = await client.changeControllerQuality("lease-1", "tok-ctrl", "360p");
+
+    expect(updated.quality).toBe("360p");
+    expect(updated.generation).toBe("gen-2");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe("/api/watch/lease-1/quality");
+    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer tok-ctrl");
+    expect(JSON.parse(String(init?.body))).toEqual({ quality: "360p" });
+  });
+
+  it("forwards preferred quality when starting a watch session via switchChannel", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      jsonResponse({
+        leaseId: "lease-1",
+        tunerId: "tuner0",
+        channelId: "5.1",
+        quality: "540p",
+        generation: "gen-1",
+        role: "controller",
+        hlsUrl: "/hls/lease-1/gen-1/master.m3u8",
+        token: "tok-1",
+        heartbeatIntervalMs: 5000,
+        viewerCount: 1,
+      }),
+    );
+
+    const client = createApiClient(fetchMock);
+    const session = await client.switchChannel(null, "5.1", "540p");
+
+    expect(session.quality).toBe("540p");
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe("/api/watch");
+    expect(JSON.parse(String(init?.body))).toEqual({ channelId: "5.1", quality: "540p" });
+  });
+
   it("matches backend contract types for ChannelsResponse timestamps and TunerItem fields", () => {
     expectTypeOf<ChannelsResponse["defaultChannelFilter"]>().toEqualTypeOf<"favorites" | "all">();
     expectTypeOf<ChannelsResponse["catalogUpdatedAt"]>().toEqualTypeOf<number | null>();

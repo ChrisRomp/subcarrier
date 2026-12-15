@@ -3,12 +3,12 @@ import { mkdir, readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import {
   DEFAULT_HLS_OUTPUT_ROOT,
-  HLS_VARIANTS,
   buildFfmpegHlsArgs,
   buildTunerStreamUrl,
   createGenerationId,
   redactSensitiveText,
   resolveGenerationDir,
+  validateHlsVariants,
   validateLeaseId,
   validateTranscodeProfile,
   validateTunerId,
@@ -26,6 +26,7 @@ import {
   type ConfirmedStreamStopEvent,
   type FfmpegHlsManagerOptions,
   type FsHelpers,
+  type HlsVariant,
   type RetuneStreamRequest,
   type SpawnFn,
   type StartStreamRequest,
@@ -79,6 +80,7 @@ interface ActiveGeneration {
   tunerId: string;
   channel: string;
   transcodeProfile: TranscodeProfile | null;
+  variants: readonly HlsVariant[];
   state: StreamState;
   generationDir: string;
   masterPlaylistPath: string;
@@ -248,7 +250,7 @@ export class FfmpegHlsManager {
       );
     }
 
-    // Validate target channel/profile before stopping the currently running generation.
+    // Validate target channel/profile/variants before stopping the currently running generation.
     const effectiveProfile =
       request.transcodeProfile === undefined
         ? this.defaultTranscodeProfile
@@ -259,6 +261,7 @@ export class FfmpegHlsManager {
       channel: request.channel,
       transcodeProfile: effectiveProfile,
     });
+    validateHlsVariants(request.variants);
 
     this.inFlightLeases.add(leaseId);
     this.inFlightTuners.add(tunerId);
@@ -528,6 +531,7 @@ export class FfmpegHlsManager {
       channel: request.channel,
       transcodeProfile: effectiveProfile,
     });
+    const variants = validateHlsVariants(request.variants);
 
     const startedAtMs = this.clock.now();
     this.generationSeq += 1;
@@ -539,7 +543,7 @@ export class FfmpegHlsManager {
     const generationDir = resolveGenerationDir(this.hlsOutputRoot, generationId);
 
     await this.fsHelpers.mkdir(generationDir, { recursive: true, mode: 0o770 });
-    for (const variant of HLS_VARIANTS) {
+    for (const variant of variants) {
       await this.fsHelpers.mkdir(path.join(generationDir, variant), {
         recursive: true,
         mode: 0o770,
@@ -551,7 +555,7 @@ export class FfmpegHlsManager {
       throw new StreamConflictError("Stream manager is shutting down.");
     }
 
-    const args = buildFfmpegHlsArgs({ streamUrl, generationDir });
+    const args = buildFfmpegHlsArgs({ streamUrl, generationDir, variants });
     const redactContext = { streamUrl, tunerHost };
     const stderrBuffer = new BoundedStderrBuffer(this.maxStderrBytes, redactContext);
 
@@ -561,6 +565,7 @@ export class FfmpegHlsManager {
       tunerId: request.tunerId,
       channel: request.channel,
       transcodeProfile,
+      variants,
     });
 
     let child: ChildProcessLike;
@@ -586,6 +591,7 @@ export class FfmpegHlsManager {
       tunerId: request.tunerId,
       channel: request.channel,
       transcodeProfile,
+      variants,
       state: "starting",
       generationDir,
       masterPlaylistPath: path.join(generationDir, "master.m3u8"),
@@ -724,7 +730,7 @@ export class FfmpegHlsManager {
         if (settled) {
           return;
         }
-        void checkGenerationReady(record.generationDir, this.fsHelpers).then(
+        void checkGenerationReady(record.generationDir, this.fsHelpers, record.variants).then(
           (ready) => {
             if (settled) {
               return;
@@ -1185,7 +1191,7 @@ export class FfmpegHlsManager {
       state: record.state,
       generationDir: record.generationDir,
       masterPlaylistPath: record.masterPlaylistPath,
-      variants: HLS_VARIANTS,
+      variants: record.variants,
       pid: record.child.pid ?? null,
       startedAtMs: record.startedAtMs,
       readyAtMs: record.readyAtMs,

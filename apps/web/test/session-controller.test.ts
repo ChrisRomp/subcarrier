@@ -93,6 +93,7 @@ function createStubApi(overrides: Partial<ApiClient> = {}): ApiClient {
     startWatch: vi.fn(),
     heartbeat: vi.fn(),
     changeControllerChannel: vi.fn(),
+    changeControllerQuality: vi.fn(),
     leave: vi.fn(async (leaseId: string) => ({ ok: true, leaseId })),
     switchChannel: vi.fn(),
     ...overrides,
@@ -1933,6 +1934,117 @@ describe("createWatchSessionController", () => {
       expect(api3.leave).not.toHaveBeenCalled();
       restoreHb3.reject(new Error("late rejection after destroy"));
       await Promise.resolve();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("retunes controller quality, skips same-quality and follower calls, and invalidates on 502 stream_error", async () => {
+    vi.useFakeTimers();
+    try {
+      const storage = createMemoryStorage();
+      const coordinator = createStubCoordinator();
+      const onTunersChanged = vi.fn();
+
+      const api = createStubApi({
+        switchChannel: vi.fn().mockResolvedValueOnce(
+          makeSession({
+            channelId: "5.1",
+            quality: "720p",
+            generation: "gen-1",
+            role: "controller",
+          }),
+        ),
+        changeControllerQuality: vi
+          .fn()
+          .mockResolvedValueOnce({
+            leaseId: "lease-1",
+            tunerId: "tuner0",
+            channelId: "5.1",
+            quality: "540p",
+            generation: "gen-2",
+            role: "controller",
+            hlsUrl: "/hls/lease-1/gen-2/master.m3u8",
+            heartbeatIntervalMs: 5_000,
+            viewerCount: 1,
+            inGracePeriod: false,
+            streamState: "running",
+          })
+          .mockRejectedValueOnce(
+            new ApiRequestError(502, "stream_error", "Unable to start stream."),
+          ),
+        heartbeat: vi.fn().mockResolvedValue({
+          leaseId: "lease-1",
+          tunerId: "tuner0",
+          channelId: "5.1",
+          quality: "540p",
+          generation: "gen-2",
+          role: "controller",
+          hlsUrl: "/hls/lease-1/gen-2/master.m3u8",
+          heartbeatIntervalMs: 5_000,
+          viewerCount: 1,
+          inGracePeriod: false,
+          streamState: "running",
+        }),
+      });
+
+      const controller = createWatchSessionController({
+        api,
+        storage,
+        coordinator,
+        onTunersChanged,
+      });
+
+      await controller.selectChannel("5.1", "720p");
+      expect(api.switchChannel).toHaveBeenCalledWith(null, "5.1", "720p");
+
+      // Same-quality request is a no-op
+      await controller.selectQuality("720p");
+      expect(api.changeControllerQuality).not.toHaveBeenCalled();
+
+      // Controller quality change updates generation, quality, hlsUrl, and storage
+      await controller.selectQuality("540p");
+      expect(api.changeControllerQuality).toHaveBeenCalledTimes(1);
+      expect(api.changeControllerQuality).toHaveBeenCalledWith("lease-1", "tok-1", "540p");
+      expect(controller.getState().session).toMatchObject({
+        leaseId: "lease-1",
+        quality: "540p",
+        generation: "gen-2",
+        hlsUrl: "/hls/lease-1/gen-2/master.m3u8",
+        token: "tok-1",
+      });
+      expect(loadStoredSession(storage)?.quality).toBe("540p");
+      expect(onTunersChanged).toHaveBeenCalledTimes(2);
+
+      // 502 stream_error during quality retune invalidates the dead lease
+      await controller.selectQuality("360p");
+      expect(controller.getState().session).toBeNull();
+      expect(controller.getState().isTuning).toBe(false);
+      expect(controller.getState().errorMessage).toBe("Unable to start stream.");
+      expect(loadStoredSession(storage)).toBeNull();
+
+      controller.destroy();
+
+      // Follower selectQuality is a no-op
+      const followerApi = createStubApi({
+        switchChannel: vi.fn().mockResolvedValueOnce(
+          makeSession({
+            channelId: "5.1",
+            quality: "720p",
+            generation: "gen-1",
+            role: "follower",
+          }),
+        ),
+      });
+      const followerController = createWatchSessionController({
+        api: followerApi,
+        storage: createMemoryStorage(),
+        coordinator: createStubCoordinator(),
+      });
+      await followerController.selectChannel("5.1", "720p");
+      await followerController.selectQuality("360p");
+      expect(followerApi.changeControllerQuality).not.toHaveBeenCalled();
+      followerController.destroy();
     } finally {
       vi.useRealTimers();
     }
