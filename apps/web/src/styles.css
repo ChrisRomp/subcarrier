@@ -76,6 +76,20 @@ input:focus-visible {
 
 .brand-group {
   display: flex;
+  align-items: center;
+  gap: 0.625rem;
+}
+
+.brand-icon {
+  display: block;
+  width: 2.5rem;
+  height: 2.5rem;
+  border-radius: 0.65rem;
+  flex: 0 0 auto;
+}
+
+.brand-copy {
+  display: flex;
   align-items: baseline;
   gap: 0.5rem;
 }

@@ -208,8 +208,11 @@ export default function App() {
     <div className="app-shell">
       <header className="app-header">
         <div className="brand-group">
-          <h1 className="brand-title">Subcarrier</h1>
-          <span className="brand-subtitle">Live TV</span>
+          <img className="brand-icon" src="/subcarrier.svg" alt="" aria-hidden="true" />
+          <div className="brand-copy">
+            <h1 className="brand-title">Subcarrier</h1>
+            <span className="brand-subtitle">Live TV</span>
+          </div>
         </div>
         <TunerStatusBar
           device={device}
