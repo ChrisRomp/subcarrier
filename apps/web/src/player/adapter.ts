@@ -36,6 +36,7 @@ export interface HlsInstanceLike {
   attachMedia(media: VideoElementLike): void;
   loadSource(url: string): void;
   startLoad(startPosition?: number): void;
+  stopLoad(): void;
   recoverMediaError(): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
   destroy(): void;
@@ -77,7 +78,60 @@ export interface HlsAdapterDeps {
 
 const DEFAULT_MAX_NETWORK_RECOVERY_ATTEMPTS = 2;
 const DEFAULT_MAX_MEDIA_RECOVERY_ATTEMPTS = 2;
+const DEFAULT_RATE_LIMIT_RETRY_DELAY_MS = 5_000;
+const MAX_RATE_LIMIT_RETRY_DELAY_MS = 120_000;
 const LIVE_EDGE_UNAVAILABLE_MESSAGE = "The live edge is not available yet. Try again in a moment.";
+
+type HlsErrorDetail = {
+  fatal?: boolean;
+  type?: string;
+  details?: string;
+  response?: { code?: number };
+  networkDetails?: {
+    status?: number;
+    headers?: { get(name: string): string | null };
+    getResponseHeader?(name: string): string | null;
+  } | null;
+};
+
+function getRetryAfterHeader(detail: HlsErrorDetail): string | null {
+  const networkDetails = detail.networkDetails;
+  if (!networkDetails) {
+    return null;
+  }
+  try {
+    const fromXhr = networkDetails.getResponseHeader?.("Retry-After");
+    if (fromXhr) {
+      return fromXhr;
+    }
+    return networkDetails.headers?.get("Retry-After") ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function getRateLimitRetryDelayMs(detail: HlsErrorDetail, nowMs = Date.now()): number {
+  const value = getRetryAfterHeader(detail)?.trim();
+  if (!value) {
+    return DEFAULT_RATE_LIMIT_RETRY_DELAY_MS;
+  }
+
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(Math.ceil(seconds * 1_000), MAX_RATE_LIMIT_RETRY_DELAY_MS);
+  }
+
+  const retryAtMs = Date.parse(value);
+  if (Number.isFinite(retryAtMs)) {
+    return Math.min(Math.max(0, retryAtMs - nowMs), MAX_RATE_LIMIT_RETRY_DELAY_MS);
+  }
+
+  return DEFAULT_RATE_LIMIT_RETRY_DELAY_MS;
+}
+
+function isRateLimitError(detail: HlsErrorDetail): boolean {
+  return detail.response?.code === 429 || detail.networkDetails?.status === 429;
+}
 
 function getErrorName(err: unknown): string {
   if (err && typeof err === "object" && "name" in err) {
@@ -108,6 +162,16 @@ export function createHlsPlayerAdapter(deps: HlsAdapterDeps): PlayerAdapter {
   let playbackProgressListener: ((...args: unknown[]) => void) | null = null;
   let seekingListener: ((...args: unknown[]) => void) | null = null;
   let seekedListener: ((...args: unknown[]) => void) | null = null;
+  let rateLimitRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let rateLimitRetryDeadlineMs: number | null = null;
+
+  function clearRateLimitRetryTimer() {
+    if (rateLimitRetryTimer !== null) {
+      clearTimeout(rateLimitRetryTimer);
+      rateLimitRetryTimer = null;
+    }
+    rateLimitRetryDeadlineMs = null;
+  }
 
   function applyHlsLevel(instance: HlsInstanceLike, quality: QualityOption) {
     const index = findHlsLevelIndex(instance.levels, quality);
@@ -188,6 +252,7 @@ export function createHlsPlayerAdapter(deps: HlsAdapterDeps): PlayerAdapter {
 
   function teardownHls() {
     detachPlaybackProgressListener();
+    clearRateLimitRetryTimer();
     if (hls) {
       hls.destroy();
       hls = null;
@@ -223,6 +288,62 @@ export function createHlsPlayerAdapter(deps: HlsAdapterDeps): PlayerAdapter {
           : 0;
         let isSeeking = Boolean(videoEl.seeking);
         let awaitingRebaseTimeupdate = false;
+
+        const resumeNetworkLoad = () => {
+          if (instance.levels.length === 0) {
+            instance.loadSource(masterUrl);
+          } else {
+            instance.startLoad();
+          }
+        };
+
+        const reportPlaybackError = (detail: HlsErrorDetail) => {
+          teardownHls();
+          callbacks?.onError(
+            detail.details
+              ? `Playback error (${detail.details}). Try selecting the channel again.`
+              : "Playback error. Try selecting the channel again.",
+          );
+        };
+
+        const scheduleRateLimitRecovery = (detail: HlsErrorDetail) => {
+          instance.stopLoad();
+          const hasPendingTimer = rateLimitRetryTimer !== null;
+          if (!hasPendingTimer) {
+            if (networkRecoveryAttempts >= maxNetworkRecoveryAttempts) {
+              reportPlaybackError(detail);
+              return;
+            }
+            networkRecoveryAttempts += 1;
+          }
+
+          const requestedDeadlineMs = Date.now() + getRateLimitRetryDelayMs(detail);
+          if (
+            hasPendingTimer &&
+            !getRetryAfterHeader(detail)
+          ) {
+            return;
+          }
+          if (
+            hasPendingTimer &&
+            rateLimitRetryDeadlineMs !== null &&
+            requestedDeadlineMs <= rateLimitRetryDeadlineMs
+          ) {
+            return;
+          }
+          if (rateLimitRetryTimer !== null) {
+            clearTimeout(rateLimitRetryTimer);
+          }
+          rateLimitRetryDeadlineMs = requestedDeadlineMs;
+          rateLimitRetryTimer = setTimeout(() => {
+            rateLimitRetryTimer = null;
+            rateLimitRetryDeadlineMs = null;
+            if (gen !== loadGen || hls !== instance) {
+              return;
+            }
+            resumeNetworkLoad();
+          }, Math.max(0, requestedDeadlineMs - Date.now()));
+        };
 
         const rebasePlaybackObservation = () => {
           const currentTime = videoEl?.currentTime;
@@ -315,23 +436,23 @@ export function createHlsPlayerAdapter(deps: HlsAdapterDeps): PlayerAdapter {
           if (gen !== loadGen || hls !== instance) {
             return;
           }
-          const detail = data as
-            | { fatal?: boolean; type?: string; details?: string }
-            | undefined;
+          const detail = data as HlsErrorDetail | undefined;
+          if (detail && isRateLimitError(detail)) {
+            scheduleRateLimitRecovery(detail);
+            return;
+          }
           if (!detail?.fatal) {
             return;
           }
-          if (
-            detail.type === networkErrorType &&
-            networkRecoveryAttempts < maxNetworkRecoveryAttempts
-          ) {
-            networkRecoveryAttempts += 1;
-            if (instance.levels.length === 0) {
-              instance.loadSource(masterUrl);
-            } else {
-              instance.startLoad();
+          if (detail.type === networkErrorType) {
+            if (rateLimitRetryTimer !== null) {
+              return;
             }
-            return;
+            if (networkRecoveryAttempts < maxNetworkRecoveryAttempts) {
+              networkRecoveryAttempts += 1;
+              resumeNetworkLoad();
+              return;
+            }
           }
           if (
             detail.type === mediaErrorType &&
@@ -341,12 +462,7 @@ export function createHlsPlayerAdapter(deps: HlsAdapterDeps): PlayerAdapter {
             instance.recoverMediaError();
             return;
           }
-          teardownHls();
-          callbacks?.onError(
-            detail.details
-              ? `Playback error (${detail.details}). Try selecting the channel again.`
-              : "Playback error. Try selecting the channel again.",
-          );
+          reportPlaybackError(detail);
         });
 
         instance.attachMedia(videoEl);
@@ -385,6 +501,9 @@ export function createHlsPlayerAdapter(deps: HlsAdapterDeps): PlayerAdapter {
     },
 
     async jumpToLive() {
+      if (mode === "hlsjs" && rateLimitRetryTimer !== null) {
+        return;
+      }
       const gen = loadGen;
       let target: number | null | undefined = null;
 

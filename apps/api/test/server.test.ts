@@ -247,6 +247,27 @@ describe("startServer", () => {
     expect(closeSpy).toHaveBeenCalledTimes(1);
   });
 
+  it("fails startup when multi-hop proxy trust is not explicit and authenticated", async () => {
+    const port = await getFreePort();
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const started = await startServer({
+      env: {
+        HOST: "127.0.0.1",
+        PORT: String(port),
+        NODE_ENV: "test",
+        TRUST_PROXY: "loopback,uniquelocal",
+        TRUST_PROXY_HOPS: "2",
+        TRUST_PROXY_SECRET: "edge-secret-value-32-characters!",
+      },
+    });
+
+    expect(started).toBeUndefined();
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
+    expect(String(consoleErrorSpy.mock.calls[0]?.[0])).toMatch(/explicit.*IP/i);
+    expect(process.exitCode).toBe(1);
+  });
+
   it("fails startup when TRUST_PROXY is set to a numeric hop count", async () => {
     const port = await getFreePort();
     const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});

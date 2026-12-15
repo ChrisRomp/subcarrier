@@ -261,6 +261,295 @@ describe("GET /hls/:leaseId/:generationId/*", () => {
     }
   });
 
+  it("rate-limits repeated HLS requests from the same client", async () => {
+    app = createApp({ runtime: createRuntimeWithStream(activeStatus()) });
+    const request = {
+      method: "GET" as const,
+      url: "/hls/lease-1/gen-active-001/720p/seg_99999.ts",
+    };
+
+    for (let attempt = 0; attempt < 600; attempt += 1) {
+      const response = await app.inject(request);
+      expect(response.statusCode).toBe(404);
+    }
+
+    const limitedHead = await app.inject({ ...request, method: "HEAD" });
+    expect(limitedHead.statusCode).toBe(429);
+    expect(limitedHead.headers["retry-after"]).toBeDefined();
+
+    const limited = await app.inject(request);
+    expect(limited.statusCode).toBe(429);
+    expect(limited.json()).toEqual({
+      error: {
+        code: "rate_limited",
+        message: "Too many HLS asset requests. Try again shortly.",
+      },
+    });
+    expect(limited.headers["retry-after"]).toBeDefined();
+  }, 15_000);
+
+  it("keeps HLS rate-limit buckets separate for authenticated proxy client addresses", async () => {
+    const proxyMarker = "edge-secret-value-32-characters!";
+    app = createApp({
+      runtime: createRuntimeWithStream(activeStatus()),
+      trustProxy: "loopback",
+      trustProxySecret: proxyMarker,
+    });
+    const url = "/hls/lease-1/gen-active-001/720p/seg_99999.ts";
+
+    for (let attempt = 0; attempt < 600; attempt += 1) {
+      const response = await app.inject({
+        method: "GET",
+        url,
+        remoteAddress: "127.0.0.1",
+        headers: {
+          "x-forwarded-for": "203.0.113.10",
+          "x-subcarrier-proxy-secret": proxyMarker,
+        },
+      });
+      expect(response.statusCode).toBe(404);
+    }
+
+    const firstClientLimited = await app.inject({
+      method: "GET",
+      url,
+      remoteAddress: "127.0.0.1",
+      headers: {
+        "x-forwarded-for": "203.0.113.10",
+        "x-subcarrier-proxy-secret": proxyMarker,
+      },
+    });
+    expect(firstClientLimited.statusCode).toBe(429);
+
+    const secondClient = await app.inject({
+      method: "GET",
+      url,
+      remoteAddress: "127.0.0.1",
+      headers: {
+        "x-forwarded-for": "203.0.113.11",
+        "x-subcarrier-proxy-secret": proxyMarker,
+      },
+    });
+    expect(secondClient.statusCode).toBe(404);
+  }, 15_000);
+
+  it("groups IPv6 HLS quota keys by /64 like the rate-limit default", async () => {
+    const proxyMarker = "edge-secret-value-32-characters!";
+    app = createApp({
+      runtime: createRuntimeWithStream(activeStatus()),
+      trustProxy: "loopback",
+      trustProxySecret: proxyMarker,
+    });
+    const url = "/hls/lease-1/gen-active-001/720p/seg_99999.ts";
+
+    for (let attempt = 0; attempt < 600; attempt += 1) {
+      const response = await app.inject({
+        method: "GET",
+        url,
+        remoteAddress: "127.0.0.1",
+        headers: {
+          "x-forwarded-for": "2001:db8:abcd:12::1",
+          "x-subcarrier-proxy-secret": proxyMarker,
+        },
+      });
+      expect(response.statusCode).toBe(404);
+    }
+
+    const sameSubnet = await app.inject({
+      method: "GET",
+      url,
+      remoteAddress: "127.0.0.1",
+      headers: {
+        "x-forwarded-for": "2001:db8:abcd:12::ffff",
+        "x-subcarrier-proxy-secret": proxyMarker,
+      },
+    });
+    expect(sameSubnet.statusCode).toBe(429);
+
+    const nextSubnet = await app.inject({
+      method: "GET",
+      url,
+      remoteAddress: "127.0.0.1",
+      headers: {
+        "x-forwarded-for": "2001:db8:abcd:13::1",
+        "x-subcarrier-proxy-secret": proxyMarker,
+      },
+    });
+    expect(nextSubnet.statusCode).toBe(404);
+  }, 15_000);
+
+  it("does not let forwarded headers bypass an HLS rate limit from an untrusted peer", async () => {
+    app = createApp({ runtime: createRuntimeWithStream(activeStatus()) });
+    const url = "/hls/lease-1/gen-active-001/720p/seg_99999.ts";
+
+    for (let attempt = 0; attempt < 600; attempt += 1) {
+      const response = await app.inject({
+        method: "GET",
+        url,
+        remoteAddress: "203.0.113.20",
+        headers: { "x-forwarded-for": "198.51.100.10" },
+      });
+      expect(response.statusCode).toBe(404);
+    }
+
+    const limited = await app.inject({
+      method: "GET",
+      url,
+      remoteAddress: "203.0.113.20",
+      headers: { "x-forwarded-for": "198.51.100.11" },
+    });
+    expect(limited.statusCode).toBe(429);
+  }, 15_000);
+
+  it("rejects cross-site HLS requests without consuming an active lease's quota", async () => {
+    app = createApp({ runtime: createRuntimeWithStream(activeStatus()) });
+    const unknownUrl = "/hls/lease-unknown/gen-active-001/master.m3u8";
+    const activeUrl = "/hls/lease-1/gen-active-001/master.m3u8";
+
+    const originOnly = await app.inject({
+      method: "GET",
+      url: unknownUrl,
+      headers: {
+        host: "subcarrier.example.test",
+        origin: "https://attacker.example",
+      },
+    });
+    expect(originOnly.statusCode).toBe(403);
+
+    for (const method of ["GET", "HEAD"] as const) {
+      const encodedPrefix = await app.inject({
+        method,
+        url: "/%68ls/lease-unknown/gen-active-001/master.m3u8",
+        headers: {
+          host: "subcarrier.example.test",
+          origin: "https://attacker.example",
+          "sec-fetch-site": "cross-site",
+        },
+      });
+      expect(encodedPrefix.statusCode).toBe(403);
+    }
+
+    for (let attempt = 0; attempt < 600; attempt += 1) {
+      const response = await app.inject({
+        method: attempt % 2 === 0 ? "GET" : "HEAD",
+        url: activeUrl,
+        headers: {
+          host: "subcarrier.example.test",
+          origin: "https://attacker.example",
+          "sec-fetch-site": "cross-site",
+        },
+      });
+      expect(response.statusCode).toBe(403);
+    }
+
+    const legitimate = await app.inject({ method: "GET", url: activeUrl });
+    expect(legitimate.statusCode).toBe(200);
+    expect(legitimate.body).toContain("#EXTM3U");
+
+    const unknown = await app.inject({ method: "GET", url: unknownUrl });
+    expect(unknown.statusCode).toBe(404);
+  }, 15_000);
+
+  it("keeps a private proxy client quota stable when an X-Forwarded-For prefix changes", async () => {
+    app = createApp({
+      runtime: createRuntimeWithStream(activeStatus()),
+      trustProxy: "loopback,uniquelocal",
+    });
+    const url = "/hls/lease-1/gen-active-001/720p/seg_99999.ts";
+
+    for (let attempt = 0; attempt < 600; attempt += 1) {
+      const response = await app.inject({
+        method: "GET",
+        url,
+        remoteAddress: "127.0.0.1",
+        headers: { "x-forwarded-for": "203.0.113.10, 192.168.1.20" },
+      });
+      expect(response.statusCode).toBe(404);
+    }
+
+    const sameClientNewPrefix = await app.inject({
+      method: "GET",
+      url,
+      remoteAddress: "127.0.0.1",
+      headers: { "x-forwarded-for": "203.0.113.11, 192.168.1.20" },
+    });
+    expect(sameClientNewPrefix.statusCode).toBe(429);
+  }, 15_000);
+
+  it("keeps a stable proxy-peer quota when an unverified X-Forwarded-For rotates", async () => {
+    app = createApp({
+      runtime: createRuntimeWithStream(activeStatus()),
+      trustProxy: "loopback,uniquelocal",
+    });
+    const url = "/hls/lease-1/gen-active-001/720p/seg_99999.ts";
+
+    for (let attempt = 0; attempt < 600; attempt += 1) {
+      const response = await app.inject({
+        method: "GET",
+        url,
+        remoteAddress: "127.0.0.1",
+        headers: {
+          "x-forwarded-for": `198.18.${Math.floor(attempt / 256)}.${attempt % 256}`,
+        },
+      });
+      expect(response.statusCode).toBe(404);
+    }
+
+    const rotatedAgain = await app.inject({
+      method: "GET",
+      url,
+      remoteAddress: "127.0.0.1",
+      headers: { "x-forwarded-for": "203.0.113.254" },
+    });
+    expect(rotatedAgain.statusCode).toBe(429);
+  }, 15_000);
+
+  it("extracts separate clients through an explicitly authenticated two-proxy chain", async () => {
+    const proxyMarker = "edge-secret-value-32-characters!";
+    app = createApp({
+      runtime: createRuntimeWithStream(activeStatus()),
+      trustProxy: "127.0.0.1,172.18.0.2",
+      trustProxyHops: 2,
+      trustProxySecret: proxyMarker,
+    });
+    const url = "/hls/lease-1/gen-active-001/720p/seg_99999.ts";
+
+    for (let attempt = 0; attempt < 600; attempt += 1) {
+      const response = await app.inject({
+        method: "GET",
+        url,
+        remoteAddress: "127.0.0.1",
+        headers: {
+          "x-forwarded-for": "203.0.113.10, 172.18.0.2",
+          "x-subcarrier-proxy-secret": proxyMarker,
+        },
+      });
+      expect(response.statusCode).toBe(404);
+    }
+
+    const firstClientLimited = await app.inject({
+      method: "GET",
+      url,
+      remoteAddress: "127.0.0.1",
+      headers: {
+        "x-forwarded-for": "203.0.113.10, 172.18.0.2",
+        "x-subcarrier-proxy-secret": proxyMarker,
+      },
+    });
+    expect(firstClientLimited.statusCode).toBe(429);
+
+    const secondClient = await app.inject({
+      method: "GET",
+      url,
+      remoteAddress: "127.0.0.1",
+      headers: {
+        "x-forwarded-for": "203.0.113.11, 172.18.0.2",
+        "x-subcarrier-proxy-secret": proxyMarker,
+      },
+    });
+    expect(secondClient.statusCode).toBe(404);
+  }, 15_000);
+
   it("returns 404 for a directory matching .m3u8 extension without leaking paths", async () => {
     await mkdir(path.join(generationDir, "dir.m3u8"), { recursive: true });
     app = createApp({ runtime: createRuntimeWithStream(activeStatus()) });

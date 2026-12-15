@@ -1,3 +1,5 @@
+import { isIP } from "node:net";
+import proxyAddr from "@fastify/proxy-addr";
 import { loadAppConfig, type AppConfig, type DefaultChannelFilter } from "./config.js";
 import { createCatalogService, type CatalogService } from "./hdhr/catalog.js";
 import { createHdhrClient, type HdhrClient } from "./hdhr/client.js";
@@ -22,7 +24,115 @@ import {
   type StreamStatus,
 } from "./streaming/index.js";
 
-export type TrustProxyConfig = boolean | string | string[];
+export type TrustProxyConfig =
+  | boolean
+  | string
+  | string[]
+  | ((address: string, hop: number) => boolean);
+
+export function parseTrustProxySecret(raw: string | undefined): string | null {
+  if (raw === undefined || raw.length === 0) {
+    return null;
+  }
+  if (/\s/.test(raw) || raw.length < 16) {
+    throw new Error(
+      "TRUST_PROXY_SECRET must be at least 16 characters and contain no whitespace",
+    );
+  }
+  return raw;
+}
+
+const MAX_TRUST_PROXY_HOPS = 5;
+
+function validateTrustProxyHops(hops: number) {
+  if (!Number.isInteger(hops) || hops < 1 || hops > MAX_TRUST_PROXY_HOPS) {
+    throw new Error(`TRUST_PROXY_HOPS must be an integer from 1 to ${MAX_TRUST_PROXY_HOPS}`);
+  }
+}
+
+function validateMultiHopTrust(
+  config: TrustProxyConfig,
+  hops: number,
+  secret: string | null,
+) {
+  validateTrustProxyHops(hops);
+  if (secret && (/\s/.test(secret) || secret.length < 16)) {
+    throw new Error(
+      "TRUST_PROXY_SECRET must be at least 16 characters and contain no whitespace",
+    );
+  }
+  if (hops === 1) {
+    return;
+  }
+  if (!secret) {
+    throw new Error("TRUST_PROXY_HOPS greater than 1 requires TRUST_PROXY_SECRET");
+  }
+  if (config === true) {
+    throw new Error("TRUST_PROXY=true is not supported for multi-hop proxy trust");
+  }
+  if (config === false || typeof config === "function") {
+    throw new Error("Multi-hop proxy trust requires an explicit TRUST_PROXY IP list");
+  }
+
+  const addresses = (Array.isArray(config) ? config : config.split(","))
+    .map((address) => address.trim())
+    .filter((address) => address.length > 0);
+  if (addresses.length < hops || addresses.some((address) => isIP(address) === 0)) {
+    throw new Error(
+      "Multi-hop TRUST_PROXY must list at least one explicit IP address per trusted hop; named ranges and CIDRs are not supported",
+    );
+  }
+}
+
+export function parseTrustProxyHops(
+  raw: string | undefined,
+  config: TrustProxyConfig,
+  secret: string | null,
+): number {
+  if (raw === undefined || raw.trim().length === 0) {
+    validateMultiHopTrust(config, 1, secret);
+    return 1;
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`TRUST_PROXY_HOPS must be an integer from 1 to ${MAX_TRUST_PROXY_HOPS}`);
+  }
+  const hops = Number(trimmed);
+  validateMultiHopTrust(config, hops, secret);
+  return hops;
+}
+
+export function scopeTrustProxy(
+  config: TrustProxyConfig,
+  hops = 1,
+  secret: string | null = null,
+): TrustProxyConfig {
+  validateMultiHopTrust(config, hops, secret);
+  if (config === false) {
+    return false;
+  }
+  if (typeof config === "function") {
+    return (address, hop) => hop < hops && config(address, hop);
+  }
+  if (config === true) {
+    return (_address, hop) => hop < hops;
+  }
+
+  const addresses = (Array.isArray(config) ? config : config.split(","))
+    .map((address) => address.trim())
+    .filter((address) => address.length > 0);
+  const matchesTrustedProxy = proxyAddr.compile(addresses);
+  if (hops > 1) {
+    const matchesProxyAtHop = addresses.map((address) => proxyAddr.compile([address]));
+    return (address, hop) =>
+      hop < hops && matchesProxyAtHop[hop]?.(address, hop) === true;
+  }
+  return (address, hop) => hop < hops && matchesTrustedProxy(address, hop);
+}
+
+export function scopeTrustProxyToImmediatePeer(config: TrustProxyConfig): TrustProxyConfig {
+  return scopeTrustProxy(config, 1, null);
+}
 
 export interface HdhrStatusClient {
   getStatus(): Promise<HdhrTunerStatus[]>;
@@ -83,7 +193,7 @@ export function parseTrustProxy(raw: string | undefined): TrustProxyConfig {
   }
   if (/^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) {
     throw new Error(
-      `TRUST_PROXY does not support numeric hop counts ("${trimmed}") in Fastify 5 for forwarded host/proto; use "loopback,uniquelocal", an explicit proxy IP/CIDR, or a boolean.`,
+      `TRUST_PROXY does not support numeric hop counts ("${trimmed}") in Fastify 5 for forwarded host/proto; configure TRUST_PROXY_HOPS separately and use explicit proxy IPs, or a boolean.`,
     );
   }
   return trimmed;
