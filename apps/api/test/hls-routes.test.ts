@@ -86,6 +86,7 @@ describe("GET /hls/:leaseId/:generationId/*", () => {
       broker,
       streamManager,
       heartbeatIntervalMs: 15_000,
+      defaultChannelFilter: "favorites",
       close: async () => {},
     };
   }

@@ -47,6 +47,7 @@ describe("createRuntimeFromEnv", () => {
     const runtime = createRuntimeFromEnv({
       HDHOMERUN_URL: "http://192.168.50.10",
       FAVORITE_CHANNELS: "2.1, 4.1",
+      DEFAULT_CHANNEL_FILTER: "all",
       STREAM_HEARTBEAT_INTERVAL_MS: "12000",
       STREAM_IDLE_TIMEOUT_MS: "36000",
       STREAM_IDLE_GRACE_MS: "4000",
@@ -58,6 +59,7 @@ describe("createRuntimeFromEnv", () => {
     }
 
     expect(runtime.heartbeatIntervalMs).toBe(12_000);
+    expect(runtime.defaultChannelFilter).toBe("all");
     expect(typeof runtime.catalog.getCatalog).toBe("function");
     expect(typeof runtime.hdhrClient.getStatus).toBe("function");
     expect(typeof runtime.broker.tune).toBe("function");
@@ -79,6 +81,7 @@ describe("createRuntimeFromEnv", () => {
     });
     const runtime = createRuntime(config);
     expect(runtime.heartbeatIntervalMs).toBe(config.streamHeartbeatIntervalMs);
+    expect(runtime.defaultChannelFilter).toBe("favorites");
     await runtime.close();
   });
 

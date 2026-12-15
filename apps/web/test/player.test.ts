@@ -63,6 +63,7 @@ describe("createHlsPlayerAdapter", () => {
   function createFakeVideo(playResult: () => Promise<void> = () => Promise.resolve()) {
     let srcValue = "";
     let srcSetCount = 0;
+    let seekableRanges: Array<readonly [number, number]> = [];
     const listeners = new Map<string, Set<(...args: unknown[]) => void>>();
 
     const video: VideoElementLike & {
@@ -70,6 +71,7 @@ describe("createHlsPlayerAdapter", () => {
       getSrcSetCount(): number;
       emit(event: string, payload?: unknown): void;
       getListenerCount(event: string): number;
+      setSeekableRanges(ranges: Array<readonly [number, number]>): void;
     } = {
       get src() {
         return srcValue;
@@ -80,6 +82,25 @@ describe("createHlsPlayerAdapter", () => {
       },
       currentTime: 0,
       seeking: false,
+      seekable: {
+        get length() {
+          return seekableRanges.length;
+        },
+        start(index: number) {
+          const range = seekableRanges[index];
+          if (!range) {
+            throw new RangeError(`Invalid seekable range index: ${index}`);
+          }
+          return range[0];
+        },
+        end(index: number) {
+          const range = seekableRanges[index];
+          if (!range) {
+            throw new RangeError(`Invalid seekable range index: ${index}`);
+          }
+          return range[1];
+        },
+      },
       canPlayType: (type: string) =>
         type === "application/vnd.apple.mpegurl" ? "maybe" : "",
       play: vi.fn(playResult),
@@ -108,6 +129,9 @@ describe("createHlsPlayerAdapter", () => {
         }
       },
       getListenerCount: (event: string) => listeners.get(event)?.size ?? 0,
+      setSeekableRanges: (ranges: Array<readonly [number, number]>) => {
+        seekableRanges = ranges;
+      },
     };
 
     return video;
@@ -121,10 +145,14 @@ describe("createHlsPlayerAdapter", () => {
     ],
   ) {
     let levels = initialLevels;
+    let liveSyncPosition: number | null = null;
     const handlers = new Map<string, (...args: unknown[]) => void>();
     const fakeHls: HlsInstanceLike = {
       get levels() {
         return levels;
+      },
+      get liveSyncPosition() {
+        return liveSyncPosition;
       },
       currentLevel: -1,
       loadLevel: -1,
@@ -143,6 +171,9 @@ describe("createHlsPlayerAdapter", () => {
       handlers,
       setLevels(next: HlsInstanceLike["levels"]) {
         levels = next;
+      },
+      setLiveSyncPosition(next: number | null) {
+        liveSyncPosition = next;
       },
     };
   }
@@ -973,5 +1004,251 @@ describe("createHlsPlayerAdapter", () => {
     expect(second.fakeHls.recoverMediaError).toHaveBeenCalledTimes(4);
     expect(second.fakeHls.destroy).not.toHaveBeenCalled();
     expect(onError).toHaveBeenCalledTimes(1);
+  });
+
+  it("jumps to liveSyncPosition in hls.js mode, restarts loading at target, seeks, and resumes playback", async () => {
+    const { fakeHls, handlers, setLiveSyncPosition } = createFakeHls();
+    const video = createFakeVideo();
+    const adapter = createHlsPlayerAdapter({
+      isHlsSupported: () => true,
+      createHls: () => fakeHls,
+      manifestParsedEvent: "hlsManifestParsed",
+      errorEvent: "hlsError",
+    });
+
+    const onPlaying = vi.fn();
+    const onError = vi.fn();
+    adapter.attach(video, { onAutoplayBlocked: vi.fn(), onPlaying, onError });
+    await adapter.load("/hls/l1/gen-1/master.m3u8", "720p");
+    handlers.get("hlsManifestParsed")?.();
+    await Promise.resolve();
+
+    video.currentTime = 12;
+    setLiveSyncPosition(120.5);
+
+    await adapter.jumpToLive();
+
+    expect(fakeHls.startLoad).toHaveBeenCalledTimes(1);
+    expect(fakeHls.startLoad).toHaveBeenCalledWith(120.5);
+    expect(video.currentTime).toBe(120.5);
+    expect(video.play).toHaveBeenCalledTimes(2);
+    expect(onPlaying).toHaveBeenCalledTimes(2);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("jumps to the final seekable range end in native HLS mode and resumes playback", async () => {
+    const video = createFakeVideo();
+    const adapter = createHlsPlayerAdapter({
+      isHlsSupported: () => false,
+      createHls: () => {
+        throw new Error("should not be called");
+      },
+      manifestParsedEvent: "hlsManifestParsed",
+      errorEvent: "hlsError",
+    });
+
+    const onPlaying = vi.fn();
+    const onError = vi.fn();
+    adapter.attach(video, { onAutoplayBlocked: vi.fn(), onPlaying, onError });
+    await adapter.load("/hls/l1/gen-1/master.m3u8", "720p");
+
+    video.currentTime = 15;
+    video.setSeekableRanges([
+      [0, 45],
+      [50, 142.25],
+    ]);
+
+    await adapter.jumpToLive();
+
+    expect(video.currentTime).toBe(142.25);
+    expect(video.play).toHaveBeenCalledTimes(2);
+    expect(onPlaying).toHaveBeenCalledTimes(2);
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it("reports unavailable live edge without seeking or playing when target is missing or no mode is active", async () => {
+    const expectedMessage = "The live edge is not available yet. Try again in a moment.";
+
+    // hls.js mode with missing liveSyncPosition
+    const { fakeHls } = createFakeHls();
+    const hlsVideo = createFakeVideo();
+    const hlsAdapter = createHlsPlayerAdapter({
+      isHlsSupported: () => true,
+      createHls: () => fakeHls,
+      manifestParsedEvent: "hlsManifestParsed",
+      errorEvent: "hlsError",
+    });
+    const onHlsError = vi.fn();
+    hlsAdapter.attach(hlsVideo, { onAutoplayBlocked: vi.fn(), onError: onHlsError });
+    await hlsAdapter.load("/hls/l1/gen-1/master.m3u8", "720p");
+    hlsVideo.currentTime = 18;
+
+    await hlsAdapter.jumpToLive();
+
+    expect(fakeHls.startLoad).not.toHaveBeenCalled();
+    expect(hlsVideo.currentTime).toBe(18);
+    expect(hlsVideo.play).not.toHaveBeenCalled();
+    expect(onHlsError).toHaveBeenCalledTimes(1);
+    expect(onHlsError).toHaveBeenCalledWith(expectedMessage);
+
+    // native mode with empty seekable ranges
+    const nativeVideo = createFakeVideo();
+    const nativeAdapter = createHlsPlayerAdapter({
+      isHlsSupported: () => false,
+      createHls: () => {
+        throw new Error("should not be called");
+      },
+      manifestParsedEvent: "hlsManifestParsed",
+      errorEvent: "hlsError",
+    });
+    const onNativeError = vi.fn();
+    nativeAdapter.attach(nativeVideo, { onAutoplayBlocked: vi.fn(), onError: onNativeError });
+    await nativeAdapter.load("/hls/l1/gen-1/master.m3u8", "720p");
+    nativeVideo.currentTime = 22;
+
+    await nativeAdapter.jumpToLive();
+
+    expect(nativeVideo.currentTime).toBe(22);
+    expect(nativeVideo.play).toHaveBeenCalledTimes(1);
+    expect(onNativeError).toHaveBeenCalledTimes(1);
+    expect(onNativeError).toHaveBeenCalledWith(expectedMessage);
+
+    // stopped adapter (no active mode)
+    nativeAdapter.stop();
+    nativeVideo.currentTime = 9;
+    await nativeAdapter.jumpToLive();
+
+    expect(nativeVideo.currentTime).toBe(9);
+    expect(nativeVideo.play).toHaveBeenCalledTimes(1);
+    expect(onNativeError).toHaveBeenCalledTimes(2);
+    expect(onNativeError).toHaveBeenLastCalledWith(expectedMessage);
+  });
+
+  it("rejects invalid live targets and handles currentTime setter errors without calling play", async () => {
+    const expectedMessage = "The live edge is not available yet. Try again in a moment.";
+
+    // hls.js invalid targets
+    const { fakeHls, setLiveSyncPosition } = createFakeHls();
+    const hlsVideo = createFakeVideo();
+    const hlsAdapter = createHlsPlayerAdapter({
+      isHlsSupported: () => true,
+      createHls: () => fakeHls,
+      manifestParsedEvent: "hlsManifestParsed",
+      errorEvent: "hlsError",
+    });
+    const onHlsError = vi.fn();
+    hlsAdapter.attach(hlsVideo, { onAutoplayBlocked: vi.fn(), onError: onHlsError });
+    await hlsAdapter.load("/hls/l1/gen-1/master.m3u8", "720p");
+    hlsVideo.currentTime = 30;
+
+    for (const invalidTarget of [Number.NaN, Number.POSITIVE_INFINITY, -1]) {
+      setLiveSyncPosition(invalidTarget);
+      await hlsAdapter.jumpToLive();
+    }
+
+    expect(fakeHls.startLoad).not.toHaveBeenCalled();
+    expect(hlsVideo.currentTime).toBe(30);
+    expect(hlsVideo.play).not.toHaveBeenCalled();
+    expect(onHlsError).toHaveBeenCalledTimes(3);
+    expect(onHlsError).toHaveBeenLastCalledWith(expectedMessage);
+
+    // native invalid targets + throwing currentTime setter
+    const nativeVideo = createFakeVideo();
+    const nativeAdapter = createHlsPlayerAdapter({
+      isHlsSupported: () => false,
+      createHls: () => {
+        throw new Error("should not be called");
+      },
+      manifestParsedEvent: "hlsManifestParsed",
+      errorEvent: "hlsError",
+    });
+    const onNativeError = vi.fn();
+    nativeAdapter.attach(nativeVideo, { onAutoplayBlocked: vi.fn(), onError: onNativeError });
+    await nativeAdapter.load("/hls/l1/gen-1/master.m3u8", "720p");
+    nativeVideo.currentTime = 40;
+
+    for (const invalidEnd of [Number.NaN, Number.POSITIVE_INFINITY, -5]) {
+      nativeVideo.setSeekableRanges([[0, invalidEnd]]);
+      await nativeAdapter.jumpToLive();
+    }
+
+    expect(nativeVideo.currentTime).toBe(40);
+    expect(nativeVideo.play).toHaveBeenCalledTimes(1);
+    expect(onNativeError).toHaveBeenCalledTimes(3);
+
+    nativeVideo.setSeekableRanges([[0, 99]]);
+    Object.defineProperty(nativeVideo, "currentTime", {
+      get: () => 40,
+      set: () => {
+        throw new DOMException("Seek not allowed", "InvalidStateError");
+      },
+      configurable: true,
+    });
+
+    await nativeAdapter.jumpToLive();
+
+    expect(nativeVideo.play).toHaveBeenCalledTimes(1);
+    expect(onNativeError).toHaveBeenCalledTimes(4);
+    expect(onNativeError).toHaveBeenLastCalledWith(expectedMessage);
+  });
+
+  it("ignores stale jumpToLive play completion and rejection after a newer load or stop", async () => {
+    let resolveJumpPlay!: () => void;
+    let rejectJumpPlay!: (err: unknown) => void;
+    let call = 0;
+
+    const video = createFakeVideo(() => {
+      call += 1;
+      if (call === 2) {
+        return new Promise<void>((resolve) => {
+          resolveJumpPlay = resolve;
+        });
+      }
+      if (call === 4) {
+        return new Promise<void>((_resolve, reject) => {
+          rejectJumpPlay = reject;
+        });
+      }
+      return Promise.resolve();
+    });
+
+    const adapter = createHlsPlayerAdapter({
+      isHlsSupported: () => false,
+      createHls: () => {
+        throw new Error("should not be called");
+      },
+      manifestParsedEvent: "hlsManifestParsed",
+      errorEvent: "hlsError",
+    });
+
+    const onAutoplayBlocked = vi.fn();
+    const onPlaying = vi.fn();
+    const onError = vi.fn();
+    adapter.attach(video, { onAutoplayBlocked, onPlaying, onError });
+
+    // 1) Stale resolve after a newer load
+    await adapter.load("/hls/l1/gen-1/master.m3u8", "720p");
+    expect(onPlaying).toHaveBeenCalledTimes(1);
+
+    video.setSeekableRanges([[0, 80]]);
+    const firstJump = adapter.jumpToLive();
+    await adapter.load("/hls/l1/gen-2/master.m3u8", "720p");
+    expect(onPlaying).toHaveBeenCalledTimes(2);
+
+    resolveJumpPlay();
+    await firstJump;
+    expect(onPlaying).toHaveBeenCalledTimes(2);
+    expect(onAutoplayBlocked).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+
+    // 2) Stale rejection after stop()
+    const secondJump = adapter.jumpToLive();
+    adapter.stop();
+    rejectJumpPlay(new DOMException("Autoplay blocked", "NotAllowedError"));
+    await secondJump;
+
+    expect(onPlaying).toHaveBeenCalledTimes(2);
+    expect(onAutoplayBlocked).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
   });
 });

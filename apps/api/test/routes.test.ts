@@ -92,6 +92,7 @@ function createFakeRuntime(overrides?: {
   tunerIds?: string[];
   streamStatuses?: Map<string, StreamStatus>;
   getOccupiedTuners?: () => string[];
+  defaultChannelFilter?: "favorites" | "all";
 }): {
   runtime: AppRuntime;
   broker: TunerBroker;
@@ -233,6 +234,7 @@ function createFakeRuntime(overrides?: {
     broker: broker as TunerBrokerLike,
     streamManager,
     heartbeatIntervalMs: 15_000,
+    defaultChannelFilter: overrides?.defaultChannelFilter ?? "favorites",
     close: closeSpy,
   };
 
@@ -381,6 +383,7 @@ describe("GET /api/channels and GET /api/tuners", () => {
     const body = response.json();
 
     expect(body.device).toEqual(SAMPLE_DEVICE);
+    expect(body.defaultChannelFilter).toBe("favorites");
     expect(body.guideStatus).toBe("ok");
     expect(body.channels).toHaveLength(3);
     expect(body.channels[0]).toMatchObject({
@@ -405,6 +408,15 @@ describe("GET /api/channels and GET /api/tuners", () => {
     expect(serialized).not.toContain("DeviceAuth");
     expect(serialized).not.toContain("deviceAuth");
     expect(serialized).not.toContain(":5004");
+  });
+
+  it("exposes configured defaultChannelFilter on GET /api/channels", async () => {
+    const { runtime } = createFakeRuntime({ defaultChannelFilter: "all" });
+    app = createApp({ runtime });
+
+    const response = await app.inject({ method: "GET", url: "/api/channels" });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().defaultChannelFilter).toBe("all");
   });
 
   it("maps catalog upstream errors to 503", async () => {

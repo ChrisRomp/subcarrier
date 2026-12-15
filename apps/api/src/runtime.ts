@@ -1,4 +1,4 @@
-import { loadAppConfig, type AppConfig } from "./config.js";
+import { loadAppConfig, type AppConfig, type DefaultChannelFilter } from "./config.js";
 import { createCatalogService, type CatalogService } from "./hdhr/catalog.js";
 import { createHdhrClient, type HdhrClient } from "./hdhr/client.js";
 import type { HdhrTunerStatus } from "./hdhr/types.js";
@@ -62,6 +62,7 @@ export interface AppRuntime {
   readonly broker: TunerBrokerLike;
   readonly streamManager: StreamManagerLike;
   readonly heartbeatIntervalMs: number;
+  readonly defaultChannelFilter: DefaultChannelFilter;
   close(): Promise<void>;
 }
 
@@ -143,6 +144,7 @@ export function createRuntime(config: AppConfig): AppRuntime {
     broker,
     streamManager,
     heartbeatIntervalMs: config.streamHeartbeatIntervalMs,
+    defaultChannelFilter: config.defaultChannelFilter,
     close(): Promise<void> {
       if (!closePromise) {
         closePromise = (async () => {

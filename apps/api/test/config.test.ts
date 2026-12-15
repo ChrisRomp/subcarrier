@@ -34,6 +34,7 @@ describe("app runtime configuration", () => {
       streamOpenTimeoutMs: 15_000,
       guideRefreshIntervalMs: 900_000,
       favoriteChannels: [],
+      defaultChannelFilter: "favorites",
       hlsRoot: "/tmp/subcarrier/hls",
       streamHeartbeatIntervalMs: 15_000,
       streamIdleTimeoutMs: 30_000,
@@ -53,6 +54,7 @@ describe("app runtime configuration", () => {
       STREAM_OPEN_TIMEOUT_MS: "8000",
       GUIDE_REFRESH_INTERVAL_MS: "60000",
       FAVORITE_CHANNELS: " 4.1, 7.1, , 4.1 , 11.2 ",
+      DEFAULT_CHANNEL_FILTER: "all",
       HLS_ROOT: "/var/tmp/subcarrier-hls",
       STREAM_HEARTBEAT_INTERVAL_MS: "10000",
       STREAM_IDLE_TIMEOUT_MS: "30000",
@@ -70,6 +72,7 @@ describe("app runtime configuration", () => {
       streamOpenTimeoutMs: 8_000,
       guideRefreshIntervalMs: 60_000,
       favoriteChannels: ["4.1", "7.1", "11.2"],
+      defaultChannelFilter: "all",
       hlsRoot: "/var/tmp/subcarrier-hls",
       streamHeartbeatIntervalMs: 10_000,
       streamIdleTimeoutMs: 30_000,
@@ -231,6 +234,26 @@ describe("app runtime configuration", () => {
           HDHR_TRANSCODE_PROFILE: bad,
         }),
       ).toThrow(/HDHR_TRANSCODE_PROFILE/i);
+    }
+  });
+
+  it("accepts favorites and all for DEFAULT_CHANNEL_FILTER and rejects invalid values", () => {
+    for (const filter of ["favorites", "all"] as const) {
+      const config = loadAppConfig({
+        HDHOMERUN_URL: "http://hdhr.example.test",
+        DEFAULT_CHANNEL_FILTER: filter,
+      });
+      expect(config.defaultChannelFilter).toBe(filter);
+    }
+
+    const badFilters = ["", "   ", "fav", "ALL", "Favorites", " all ", "none"];
+    for (const bad of badFilters) {
+      expect(() =>
+        loadAppConfig({
+          HDHOMERUN_URL: "http://hdhr.example.test",
+          DEFAULT_CHANNEL_FILTER: bad,
+        }),
+      ).toThrow(/DEFAULT_CHANNEL_FILTER/i);
     }
   });
 });

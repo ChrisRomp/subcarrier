@@ -46,19 +46,19 @@ export function ChannelList({
         <div className="channel-filter-tabs" role="group" aria-label="Channel filter">
           <button
             type="button"
-            className={`filter-tab${!favoritesOnly ? " filter-tab--active" : ""}`}
-            aria-pressed={!favoritesOnly}
-            onClick={() => onFavoritesOnlyChange(false)}
-          >
-            All ({totalCount})
-          </button>
-          <button
-            type="button"
             className={`filter-tab${favoritesOnly ? " filter-tab--active" : ""}`}
             aria-pressed={favoritesOnly}
             onClick={() => onFavoritesOnlyChange(true)}
           >
             Favorites ({favoriteCount})
+          </button>
+          <button
+            type="button"
+            className={`filter-tab${!favoritesOnly ? " filter-tab--active" : ""}`}
+            aria-pressed={!favoritesOnly}
+            onClick={() => onFavoritesOnlyChange(false)}
+          >
+            All ({totalCount})
           </button>
         </div>
 

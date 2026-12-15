@@ -233,6 +233,7 @@ describe("createApiClient", () => {
   });
 
   it("matches backend contract types for ChannelsResponse timestamps and TunerItem fields", () => {
+    expectTypeOf<ChannelsResponse["defaultChannelFilter"]>().toEqualTypeOf<"favorites" | "all">();
     expectTypeOf<ChannelsResponse["catalogUpdatedAt"]>().toEqualTypeOf<number | null>();
     expectTypeOf<ChannelsResponse["guideUpdatedAt"]>().toEqualTypeOf<number | null>();
     expectTypeOf<Extract<keyof TunerItem, "leaseId" | "generation">>().toBeNever();

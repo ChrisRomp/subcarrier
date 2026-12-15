@@ -117,6 +117,7 @@ const MOCK_CHANNELS = {
       next: null,
     },
   ],
+  defaultChannelFilter: "favorites",
   catalogUpdatedAt: 1_797_271_200_000,
   guideUpdatedAt: 1_797_271_200_000,
   guideStatus: "ok",
@@ -190,6 +191,9 @@ async function installMockPlayer(page: Page, options?: { blockFirstAutoplay?: bo
         setQuality(quality: string) {
           events.push({ type: "setQuality", args: [quality] });
         },
+        async jumpToLive() {
+          events.push({ type: "jumpToLive", args: [] });
+        },
         async play() {
           events.push({ type: "play", args: [] });
           callbacks?.onPlaying?.();
@@ -221,28 +225,135 @@ test("renders channel list with favorites first, search/filtering, badges, and s
   await expect(page.getByRole("heading", { level: 1, name: "Subcarrier" })).toBeVisible();
   await expect(page.getByText("Scaffold ready.")).toHaveCount(0);
 
-  // Favorites appear first in numeric order (2.1, 5.1) followed by non-favorites (11.1, 50.1)
+  // Favorites tab is leftmost and selected by default
+  const filterGroup = page.getByRole("group", { name: /Channel filter/i });
+  const filterTabs = filterGroup.getByRole("button");
+  await expect(filterTabs).toHaveCount(2);
+  await expect(filterTabs.nth(0)).toHaveText(/^Favorites \(2\)$/);
+  await expect(filterTabs.nth(0)).toHaveAttribute("aria-pressed", "true");
+  await expect(filterTabs.nth(1)).toHaveText(/^All \(4\)$/);
+  await expect(filterTabs.nth(1)).toHaveAttribute("aria-pressed", "false");
+
+  // Only favorite channels appear initially in numeric order (2.1, 5.1)
   const channelButtons = page.locator('[data-testid="channel-item"]');
-  await expect(channelButtons).toHaveCount(4);
-  const numbers = await channelButtons.locator('[data-testid="channel-number"]').allTextContents();
-  expect(numbers).toEqual(["2.1", "5.1", "11.1", "50.1"]);
+  await expect(channelButtons).toHaveCount(2);
+  const favoriteNumbers = await channelButtons.locator('[data-testid="channel-number"]').allTextContents();
+  expect(favoriteNumbers).toEqual(["2.1", "5.1"]);
 
   // Shared watching indicator and badges
   await expect(page.getByText("2 watching").first()).toBeVisible();
   await expect(channelButtons.nth(1).getByText("Fav", { exact: true })).toBeVisible();
   await expect(channelButtons.nth(1).getByText("HD", { exact: true })).toBeVisible();
+
+  // Clicking All exposes all 4 channels in favorites-first order (2.1, 5.1, 11.1, 50.1)
+  await filterTabs.nth(1).click();
+  await expect(filterTabs.nth(1)).toHaveAttribute("aria-pressed", "true");
+  await expect(filterTabs.nth(0)).toHaveAttribute("aria-pressed", "false");
+  await expect(channelButtons).toHaveCount(4);
+  const allNumbers = await channelButtons.locator('[data-testid="channel-number"]').allTextContents();
+  expect(allNumbers).toEqual(["2.1", "5.1", "11.1", "50.1"]);
   await expect(channelButtons.nth(3).getByText("DRM", { exact: true })).toBeVisible();
 
-  // Favorites filter toggle
-  await page.getByRole("button", { name: /^Favorites/i }).click();
-  await expect(channelButtons).toHaveCount(2);
-
-  // Switch back to All and search
-  await page.getByRole("button", { name: /^All/i }).click();
-  await expect(channelButtons).toHaveCount(4);
+  // Search for PBS works
   await page.getByRole("searchbox", { name: /Search channels/i }).fill("PBS");
   await expect(channelButtons).toHaveCount(1);
   await expect(channelButtons.first()).toContainText("WTTW-HD");
+});
+
+test("selects All tab initially when server defaultChannelFilter is all and preserves user tab selection across background refresh", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await installMockPlayer(page);
+
+  let channelsFetchCount = 0;
+  await page.route("**/api/channels", (route) => {
+    channelsFetchCount += 1;
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        ...MOCK_CHANNELS,
+        defaultChannelFilter: "all",
+      }),
+    });
+  });
+  await page.route("**/api/tuners", (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(MOCK_TUNERS_SHARED) }),
+  );
+
+  await page.goto("/");
+
+  const filterGroup = page.getByRole("group", { name: /Channel filter/i });
+  const filterTabs = filterGroup.getByRole("button");
+  await expect(filterTabs).toHaveCount(2);
+  await expect(filterTabs.nth(0)).toHaveText(/^Favorites \(2\)$/);
+  await expect(filterTabs.nth(0)).toHaveAttribute("aria-pressed", "false");
+  await expect(filterTabs.nth(1)).toHaveText(/^All \(4\)$/);
+  await expect(filterTabs.nth(1)).toHaveAttribute("aria-pressed", "true");
+
+  const channelButtons = page.locator('[data-testid="channel-item"]');
+  await expect(channelButtons).toHaveCount(4);
+  const allNumbers = await channelButtons.locator('[data-testid="channel-number"]').allTextContents();
+  expect(allNumbers).toEqual(["2.1", "5.1", "11.1", "50.1"]);
+
+  // User switches to Favorites; a 60s background catalog refresh must not overwrite the selection
+  await filterTabs.nth(0).click();
+  await expect(filterTabs.nth(0)).toHaveAttribute("aria-pressed", "true");
+  await expect(filterTabs.nth(1)).toHaveAttribute("aria-pressed", "false");
+  await expect(channelButtons).toHaveCount(2);
+
+  await page.clock.runFor(60_000);
+  await expect.poll(() => channelsFetchCount).toBeGreaterThanOrEqual(2);
+  await expect(filterTabs.nth(0)).toHaveAttribute("aria-pressed", "true");
+  await expect(filterTabs.nth(1)).toHaveAttribute("aria-pressed", "false");
+  await expect(channelButtons).toHaveCount(2);
+});
+
+test("applies defaultChannelFilter all after the initial catalog request fails and the background refresh succeeds", async ({
+  page,
+}) => {
+  await page.clock.install();
+  await installMockPlayer(page);
+
+  let channelsFetchCount = 0;
+  await page.route("**/api/channels", (route) => {
+    channelsFetchCount += 1;
+    if (channelsFetchCount === 1) {
+      return route.fulfill({
+        status: 503,
+        contentType: "application/json",
+        body: JSON.stringify({ error: { code: "upstream_unavailable" } }),
+      });
+    }
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        ...MOCK_CHANNELS,
+        defaultChannelFilter: "all",
+      }),
+    });
+  });
+  await page.route("**/api/tuners", (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(MOCK_TUNERS_SHARED) }),
+  );
+
+  await page.goto("/");
+  await expect(page.getByRole("alert")).toBeVisible();
+
+  const allTab = page.getByRole("button", { name: /^All \(0\)/i });
+  await expect(allTab).toHaveAttribute("aria-pressed", "false");
+
+  await page.clock.runFor(60_000);
+  await expect.poll(() => channelsFetchCount).toBeGreaterThanOrEqual(2);
+
+  const filterTabs = page.getByRole("group", { name: /Channel filter/i }).getByRole("button");
+  await expect(filterTabs.nth(0)).toHaveText(/^Favorites \(2\)$/);
+  await expect(filterTabs.nth(0)).toHaveAttribute("aria-pressed", "false");
+  await expect(filterTabs.nth(1)).toHaveText(/^All \(4\)$/);
+  await expect(filterTabs.nth(1)).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator('[data-testid="channel-item"]')).toHaveCount(4);
 });
 
 test("starts playback on click, handles autoplay block, switches manual quality (no Auto), and leaves on Stop", async ({
@@ -285,6 +396,10 @@ test("starts playback on click, handles autoplay block, switches manual quality 
 
   await page.goto("/");
 
+  // Jump to live is absent before a watch session starts
+  const jumpToLiveBtn = page.getByRole("button", { name: /^Jump to live$/i });
+  await expect(jumpToLiveBtn).toHaveCount(0);
+
   // Click channel 5.1
   await page.locator('[data-testid="channel-item"]').filter({ hasText: "WMAQ-HD" }).click();
 
@@ -298,6 +413,22 @@ test("starts playback on click, handles autoplay block, switches manual quality 
   await expect(playOverlayBtn).toBeVisible();
   await playOverlayBtn.click();
   await expect(playOverlayBtn).toHaveCount(0);
+
+  const video = page.locator("video");
+  await expect(video).toHaveAttribute("controlslist", "noplaybackrate");
+  await video.evaluate((element) => {
+    const player = element as HTMLVideoElement;
+    player.playbackRate = 1.5;
+    player.dispatchEvent(new Event("ratechange"));
+  });
+  await expect
+    .poll(() => video.evaluate((element) => (element as HTMLVideoElement).playbackRate))
+    .toBe(1);
+
+  // Jump to live is visible and enabled during active playback, and delegates to the adapter
+  await expect(jumpToLiveBtn).toBeVisible();
+  await expect(jumpToLiveBtn).toBeEnabled();
+  await jumpToLiveBtn.click();
 
   // Quality selector defaults to 720p, has 720p/540p/360p and NO Auto
   const qualityGroup = page.getByRole("group", { name: /Video quality/i });
@@ -313,9 +444,10 @@ test("starts playback on click, handles autoplay block, switches manual quality 
     "true",
   );
 
-  // Stop watching sends Bearer leave
+  // Stop watching sends Bearer leave and removes Jump to live
   await page.getByRole("button", { name: /Stop watching/i }).click();
   await expect.poll(() => leaveAuthHeader).toBe("Bearer tok-e2e-1");
+  await expect(jumpToLiveBtn).toHaveCount(0);
 
   const playerEvents = await page.evaluate(
     () => (window as unknown as { __PLAYER_EVENTS__: Array<{ type: string; args: unknown[] }> }).__PLAYER_EVENTS__,
@@ -325,6 +457,9 @@ test("starts playback on click, handles autoplay block, switches manual quality 
     args: ["/hls/lease-1/gen-1/master.m3u8", "720p"],
   });
   expect(playerEvents).toContainEqual({ type: "play", args: [] });
+  expect(playerEvents.filter((e) => e.type === "jumpToLive")).toEqual([
+    { type: "jumpToLive", args: [] },
+  ]);
   expect(playerEvents).toContainEqual({ type: "setQuality", args: ["360p"] });
   expect(playerEvents).toContainEqual({ type: "stop", args: [] });
 });
@@ -457,6 +592,7 @@ test("keeps follower session intact on 409 busy and adopts heartbeat channel/rol
   await expect(page.getByRole("heading", { level: 2, name: /5\.1\s+WMAQ-HD/i })).toBeVisible();
 
   // Attempt to switch to 11.1 -> 409 busy error, old session stays intact (no leave called)
+  await page.getByRole("button", { name: /^All/i }).click();
   await page.locator('[data-testid="channel-item"]').filter({ hasText: "WTTW-HD" }).click();
   await expect(page.getByRole("alert")).toContainText(/All tuners are currently busy/i);
   expect(leaveCalled).toBe(false);
@@ -493,6 +629,7 @@ test("displays plain-language DRM message when selecting a DRM channel", async (
   );
 
   await page.goto("/");
+  await page.getByRole("button", { name: /^All/i }).click();
   await page.locator('[data-testid="channel-item"]').filter({ hasText: "DRM-TEST" }).click();
   await expect(page.getByRole("alert")).toContainText(/DRM-protected/i);
 });
