@@ -163,12 +163,14 @@ export function createHlsPlayerAdapter(deps: HlsAdapterDeps): PlayerAdapter {
   let seekingListener: ((...args: unknown[]) => void) | null = null;
   let seekedListener: ((...args: unknown[]) => void) | null = null;
   let rateLimitRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let rateLimitRetryDeadlineMs: number | null = null;
 
   function clearRateLimitRetryTimer() {
     if (rateLimitRetryTimer !== null) {
       clearTimeout(rateLimitRetryTimer);
       rateLimitRetryTimer = null;
     }
+    rateLimitRetryDeadlineMs = null;
   }
 
   function applyHlsLevel(instance: HlsInstanceLike, quality: QualityOption) {
@@ -295,19 +297,52 @@ export function createHlsPlayerAdapter(deps: HlsAdapterDeps): PlayerAdapter {
           }
         };
 
+        const reportPlaybackError = (detail: HlsErrorDetail) => {
+          teardownHls();
+          callbacks?.onError(
+            detail.details
+              ? `Playback error (${detail.details}). Try selecting the channel again.`
+              : "Playback error. Try selecting the channel again.",
+          );
+        };
+
         const scheduleRateLimitRecovery = (detail: HlsErrorDetail) => {
           instance.stopLoad();
-          if (rateLimitRetryTimer !== null) {
+          const hasPendingTimer = rateLimitRetryTimer !== null;
+          if (!hasPendingTimer || detail.fatal === true) {
+            if (networkRecoveryAttempts >= maxNetworkRecoveryAttempts) {
+              reportPlaybackError(detail);
+              return;
+            }
+            networkRecoveryAttempts += 1;
+          }
+
+          const requestedDeadlineMs = Date.now() + getRateLimitRetryDelayMs(detail);
+          if (
+            hasPendingTimer &&
+            !getRetryAfterHeader(detail)
+          ) {
             return;
           }
-          const delayMs = getRateLimitRetryDelayMs(detail);
+          if (
+            hasPendingTimer &&
+            rateLimitRetryDeadlineMs !== null &&
+            requestedDeadlineMs <= rateLimitRetryDeadlineMs
+          ) {
+            return;
+          }
+          if (rateLimitRetryTimer !== null) {
+            clearTimeout(rateLimitRetryTimer);
+          }
+          rateLimitRetryDeadlineMs = requestedDeadlineMs;
           rateLimitRetryTimer = setTimeout(() => {
             rateLimitRetryTimer = null;
+            rateLimitRetryDeadlineMs = null;
             if (gen !== loadGen || hls !== instance) {
               return;
             }
             resumeNetworkLoad();
-          }, delayMs);
+          }, Math.max(0, requestedDeadlineMs - Date.now()));
         };
 
         const rebasePlaybackObservation = () => {
@@ -402,23 +437,22 @@ export function createHlsPlayerAdapter(deps: HlsAdapterDeps): PlayerAdapter {
             return;
           }
           const detail = data as HlsErrorDetail | undefined;
-          if (
-            detail?.type === networkErrorType &&
-            isRateLimitError(detail)
-          ) {
+          if (detail && isRateLimitError(detail)) {
             scheduleRateLimitRecovery(detail);
             return;
           }
           if (!detail?.fatal) {
             return;
           }
-          if (
-            detail.type === networkErrorType &&
-            networkRecoveryAttempts < maxNetworkRecoveryAttempts
-          ) {
-            networkRecoveryAttempts += 1;
-            resumeNetworkLoad();
-            return;
+          if (detail.type === networkErrorType) {
+            if (rateLimitRetryTimer !== null) {
+              return;
+            }
+            if (networkRecoveryAttempts < maxNetworkRecoveryAttempts) {
+              networkRecoveryAttempts += 1;
+              resumeNetworkLoad();
+              return;
+            }
           }
           if (
             detail.type === mediaErrorType &&
@@ -428,12 +462,7 @@ export function createHlsPlayerAdapter(deps: HlsAdapterDeps): PlayerAdapter {
             instance.recoverMediaError();
             return;
           }
-          teardownHls();
-          callbacks?.onError(
-            detail.details
-              ? `Playback error (${detail.details}). Try selecting the channel again.`
-              : "Playback error. Try selecting the channel again.",
-          );
+          reportPlaybackError(detail);
         });
 
         instance.attachMedia(videoEl);

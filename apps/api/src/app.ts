@@ -1,9 +1,12 @@
+import { timingSafeEqual } from "node:crypto";
+import { isIP } from "node:net";
 import { existsSync } from "node:fs";
 import { open, realpath, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import rateLimit from "@fastify/rate-limit";
 import fastifyStatic from "@fastify/static";
+import { Address6 } from "ip-address";
 import Fastify, {
   type FastifyInstance,
   type FastifyReply,
@@ -11,7 +14,7 @@ import Fastify, {
 } from "fastify";
 import { z } from "zod";
 import {
-  scopeTrustProxyToImmediatePeer,
+  scopeTrustProxy,
   type AppRuntime,
   type TrustProxyConfig,
 } from "./runtime.js";
@@ -66,12 +69,17 @@ const changeQualityRequestSchema = z
 export interface CreateAppOptions {
   runtime?: AppRuntime | null;
   trustProxy?: TrustProxyConfig;
+  trustProxyHops?: number;
+  trustProxySecret?: string | null;
   logger?: boolean;
   webRoot?: string;
 }
 
+const PROXY_SECRET_HEADER = "x-subcarrier-proxy-secret";
+
 const LOG_REDACT_PATHS = [
   "req.headers.authorization",
+  `req.headers.${PROXY_SECRET_HEADER}`,
   "req.headers.cookie",
   "*.viewerToken",
   "*.token",
@@ -79,6 +87,50 @@ const LOG_REDACT_PATHS = [
   "*.deviceAuth",
   "*.DeviceAuth",
 ];
+
+function matchesProxySecret(
+  supplied: string | string[] | undefined,
+  expected: string | null,
+): boolean {
+  if (!expected || typeof supplied !== "string") {
+    return false;
+  }
+  const suppliedBuffer = Buffer.from(supplied);
+  const expectedBuffer = Buffer.from(expected);
+  return (
+    suppliedBuffer.length === expectedBuffer.length &&
+    timingSafeEqual(suppliedBuffer, expectedBuffer)
+  );
+}
+
+function normalizeRateLimitAddress(address: string): string {
+  const withoutZone = address.split("%", 1)[0] ?? address;
+  if (isIP(withoutZone) !== 6) {
+    return withoutZone.toLowerCase();
+  }
+  const ipv6 = new Address6(withoutZone);
+  if (ipv6.isMapped4()) {
+    return ipv6.to4().correctForm();
+  }
+  return new Address6(`${withoutZone}/64`).startAddress().correctForm();
+}
+
+function createHlsRateLimitKeyGenerator(
+  trustProxyEnabled: boolean,
+  proxySecret: string | null,
+) {
+  return (request: FastifyRequest): string => {
+    const peerAddress = request.socket.remoteAddress;
+    if (
+      trustProxyEnabled &&
+      matchesProxySecret(request.headers[PROXY_SECRET_HEADER], proxySecret) &&
+      isIP(request.ip.split("%", 1)[0] ?? request.ip) !== 0
+    ) {
+      return normalizeRateLimitAddress(request.ip);
+    }
+    return normalizeRateLimitAddress(peerAddress ?? request.ip);
+  };
+}
 
 function sendError(
   reply: FastifyReply,
@@ -408,7 +460,14 @@ export function resolveWebRoot(moduleUrl: string = import.meta.url): string {
 
 export function createApp(options: CreateAppOptions = {}): FastifyInstance {
   const runtime = options.runtime ?? null;
-  const trustProxy = scopeTrustProxyToImmediatePeer(options.trustProxy ?? false);
+  const trustProxyOption = options.trustProxy ?? false;
+  const trustProxyHops = options.trustProxyHops ?? 1;
+  const trustProxySecret = options.trustProxySecret ?? null;
+  const trustProxy = scopeTrustProxy(trustProxyOption, trustProxyHops, trustProxySecret);
+  const hlsRateLimitKeyGenerator = createHlsRateLimitKeyGenerator(
+    trustProxyOption !== false,
+    trustProxySecret,
+  );
   const enableLogger = options.logger ?? process.env.NODE_ENV === "production";
 
   const app = Fastify({
@@ -899,6 +958,7 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
         onRequest: hlsApp.rateLimit({
           max: 600,
           timeWindow: "1 minute",
+          keyGenerator: hlsRateLimitKeyGenerator,
         }),
       },
       async (request, reply) => {

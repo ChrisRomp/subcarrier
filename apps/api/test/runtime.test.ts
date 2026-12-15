@@ -3,6 +3,9 @@ import {
   createRuntime,
   createRuntimeFromEnv,
   parseTrustProxy,
+  parseTrustProxyHops,
+  parseTrustProxySecret,
+  scopeTrustProxy,
   scopeTrustProxyToImmediatePeer,
 } from "../src/runtime.js";
 import { loadAppConfig } from "../src/config.js";
@@ -21,6 +24,50 @@ describe("parseTrustProxy", () => {
     expect(parseTrustProxy("loopback")).toBe("loopback");
     expect(parseTrustProxy("loopback,uniquelocal")).toBe("loopback,uniquelocal");
     expect(parseTrustProxy("127.0.0.1,100.64.0.0/10")).toBe("127.0.0.1,100.64.0.0/10");
+  });
+
+  it("requires explicit proxy addresses and an authentication secret for multi-hop", () => {
+    const proxyMarker = "edge-proxy-auth-test-value-32-chars!";
+    expect(parseTrustProxySecret(undefined)).toBeNull();
+    expect(parseTrustProxySecret("")).toBeNull();
+    expect(parseTrustProxySecret(proxyMarker)).toBe(proxyMarker);
+    expect(() => parseTrustProxySecret("short")).toThrow(/TRUST_PROXY_SECRET/i);
+    expect(() => parseTrustProxySecret(` ${proxyMarker}`)).toThrow(/TRUST_PROXY_SECRET/i);
+
+    expect(parseTrustProxyHops(undefined, "127.0.0.1", null)).toBe(1);
+    expect(parseTrustProxyHops("1", "loopback,uniquelocal", null)).toBe(1);
+    expect(parseTrustProxyHops("2", "127.0.0.1,172.18.0.2", proxyMarker)).toBe(2);
+
+    expect(() => parseTrustProxyHops("2", "loopback,uniquelocal", proxyMarker)).toThrow(
+      /explicit.*IP/i,
+    );
+    expect(() => parseTrustProxyHops("2", "127.0.0.1,172.18.0.2", null)).toThrow(
+      /TRUST_PROXY_SECRET/i,
+    );
+    expect(() => parseTrustProxyHops("2", true, proxyMarker)).toThrow(/TRUST_PROXY=true/i);
+    for (const raw of ["0", "-1", "1.5", "6", "nope"]) {
+      expect(() => parseTrustProxyHops(raw, "127.0.0.1", proxyMarker)).toThrow(
+        /TRUST_PROXY_HOPS/i,
+      );
+    }
+  });
+
+  it("supports an explicit, bounded multi-hop trust predicate", () => {
+    const trust = scopeTrustProxy(
+      "127.0.0.1,172.18.0.2",
+      2,
+      "edge-proxyMarker-value-32-characters!",
+    );
+    expect(typeof trust).toBe("function");
+    if (typeof trust !== "function") {
+      throw new Error("Expected a trust predicate");
+    }
+
+    expect(trust("127.0.0.1", 0)).toBe(true);
+    expect(trust("172.18.0.2", 1)).toBe(true);
+    expect(trust("172.18.0.2", 0)).toBe(false);
+    expect(trust("172.18.0.3", 1)).toBe(false);
+    expect(trust("203.0.113.10", 2)).toBe(false);
   });
 
   it("trusts configured peers only as the immediate proxy hop", () => {
@@ -62,7 +109,7 @@ describe("parseTrustProxy", () => {
   it("rejects numeric hop counts with a clear error", () => {
     for (const raw of ["0", "1", "2", "-1", " 1 "]) {
       expect(() => parseTrustProxy(raw)).toThrow(/TRUST_PROXY.*numeric/i);
-      expect(() => parseTrustProxy(raw)).toThrow(/loopback,uniquelocal/i);
+      expect(() => parseTrustProxy(raw)).toThrow(/TRUST_PROXY_HOPS/i);
     }
   });
 });

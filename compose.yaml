@@ -11,7 +11,10 @@ services:
       HDHR_TRANSCODE_PROFILE: "${HDHR_TRANSCODE_PROFILE:-none}"
       FAVORITE_CHANNELS: "${FAVORITE_CHANNELS:-}"
       DEFAULT_CHANNEL_FILTER: "${DEFAULT_CHANNEL_FILTER:-favorites}"
-      # Trust matching addresses as the immediate proxy peer only; XFF client hops are not trusted.
+      # One trusted forwarding hop is the safe default. Multi-hop requires
+      # explicit proxy IPs plus a sanitizing edge that authenticates with the secret.
       TRUST_PROXY: "${TRUST_PROXY:-loopback,uniquelocal}"
+      TRUST_PROXY_HOPS: "${TRUST_PROXY_HOPS:-1}"
+      TRUST_PROXY_SECRET: "${TRUST_PROXY_SECRET:-}"
     ports:
       - "${SUBCARRIER_HOST_BIND:-127.0.0.1}:${SUBCARRIER_HOST_PORT:-8080}:8080"

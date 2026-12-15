@@ -6,6 +6,8 @@ import { loadServerConfig } from "./config.js";
 import {
   createRuntimeFromEnv,
   parseTrustProxy,
+  parseTrustProxyHops,
+  parseTrustProxySecret,
   type AppRuntime,
 } from "./runtime.js";
 
@@ -110,9 +112,18 @@ export async function startServer(
         runtime = createdRuntime;
         appRuntime = createdRuntime;
       }
+      const trustProxy = parseTrustProxy(env.TRUST_PROXY);
+      const trustProxySecret = parseTrustProxySecret(env.TRUST_PROXY_SECRET);
+      const trustProxyHops = parseTrustProxyHops(
+        env.TRUST_PROXY_HOPS,
+        trustProxy,
+        trustProxySecret,
+      );
       app = buildApp({
         runtime: appRuntime,
-        trustProxy: parseTrustProxy(env.TRUST_PROXY),
+        trustProxy,
+        trustProxyHops,
+        trustProxySecret,
         logger: env.NODE_ENV === "production",
       });
       appOwnsRuntime = appRuntime !== null;
