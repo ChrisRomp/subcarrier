@@ -339,6 +339,81 @@ describe("createHlsPlayerAdapter", () => {
     expect(onError).toHaveBeenCalledTimes(1);
   });
 
+  it("does not consume another recovery attempt for 429 errors during an active cooldown", async () => {
+    vi.useFakeTimers();
+    const { fakeHls, handlers } = createFakeHls();
+    const video = createFakeVideo();
+    const adapter = createHlsPlayerAdapter({
+      isHlsSupported: () => true,
+      createHls: () => fakeHls,
+      manifestParsedEvent: "hlsManifestParsed",
+      errorEvent: "hlsError",
+      networkErrorType: "networkError",
+      maxNetworkRecoveryAttempts: 2,
+    });
+    const onError = vi.fn();
+
+    try {
+      adapter.attach(video, { onAutoplayBlocked: vi.fn(), onError });
+      await adapter.load("/hls/l1/gen-1/master.m3u8", "720p");
+      const emitError = handlers.get("hlsError")!;
+
+      emitError("hlsError", {
+        fatal: true,
+        type: "networkError",
+        details: "fragLoadError",
+        response: { code: 429 },
+        networkDetails: { getResponseHeader: () => "4" },
+      });
+      emitError("hlsError", {
+        fatal: true,
+        type: "networkError",
+        details: "levelLoadError",
+        response: { code: 429 },
+        networkDetails: { getResponseHeader: () => "5" },
+      });
+      emitError("hlsError", {
+        fatal: true,
+        type: "networkError",
+        details: "fragLoadError",
+        response: { code: 429 },
+      });
+
+      expect(fakeHls.stopLoad).toHaveBeenCalledTimes(3);
+      expect(fakeHls.destroy).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(fakeHls.startLoad).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fakeHls.startLoad).toHaveBeenCalledTimes(1);
+
+      emitError("hlsError", {
+        fatal: true,
+        type: "networkError",
+        details: "fragLoadError",
+        response: { code: 429 },
+        networkDetails: { getResponseHeader: () => "0" },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fakeHls.startLoad).toHaveBeenCalledTimes(2);
+      expect(onError).not.toHaveBeenCalled();
+
+      emitError("hlsError", {
+        fatal: true,
+        type: "networkError",
+        details: "fragLoadError",
+        response: { code: 429 },
+        networkDetails: { getResponseHeader: () => "0" },
+      });
+      expect(fakeHls.destroy).toHaveBeenCalledTimes(1);
+      expect(onError).toHaveBeenCalledTimes(1);
+    } finally {
+      adapter.destroy();
+      vi.useRealTimers();
+    }
+  });
+
   it("extends a 429 cooldown and blocks all load attempts until the latest Retry-After", async () => {
     vi.useFakeTimers();
     const { fakeHls, handlers, setLiveSyncPosition } = createFakeHls();

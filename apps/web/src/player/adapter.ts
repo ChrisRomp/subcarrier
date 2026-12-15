@@ -309,7 +309,7 @@ export function createHlsPlayerAdapter(deps: HlsAdapterDeps): PlayerAdapter {
         const scheduleRateLimitRecovery = (detail: HlsErrorDetail) => {
           instance.stopLoad();
           const hasPendingTimer = rateLimitRetryTimer !== null;
-          if (!hasPendingTimer || detail.fatal === true) {
+          if (!hasPendingTimer) {
             if (networkRecoveryAttempts >= maxNetworkRecoveryAttempts) {
               reportPlaybackError(detail);
               return;
