@@ -1,0 +1,14 @@
+{
+  "name": "@subcarrier/api",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --project tsconfig.json",
+    "typecheck": "tsc --noEmit --project tsconfig.json"
+  },
+  "dependencies": {
+    "@fastify/static": "^11.0.0",
+    "fastify": "^5.12.9",
+    "zod": "^4.6.7"
+  }
+}

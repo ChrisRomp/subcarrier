@@ -1,0 +1,11 @@
+node_modules/
+**/node_modules/
+**/dist/
+coverage/
+playwright-report/
+test-results/
+.npm-cache/
+.env
+.env.*
+!.env.example
+.DS_Store
