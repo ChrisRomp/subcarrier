@@ -915,6 +915,82 @@ describe("Controller-only watch mutations (channel and quality)", () => {
     expect(body).not.toHaveProperty("viewerId");
   });
 
+  it("forwards valid quality overrides on POST /api/watch/:leaseId/channel and rejects invalid quality without stopping the stream", async () => {
+    let genCounter = 1;
+    const retuneSpy = vi.fn(async () => ({ generation: `gen-custom-${genCounter++}` }));
+    const stopSpy = vi.fn(async () => {});
+    const { runtime } = createFakeRuntime({
+      driver: {
+        start: vi.fn(async () => ({ generation: `gen-custom-${genCounter++}` })),
+        retune: retuneSpy,
+        stop: stopSpy,
+      },
+    });
+    app = createApp({ runtime });
+
+    const ctrl = (
+      await app.inject({
+        method: "POST",
+        url: "/api/watch",
+        headers: { "content-type": "application/json" },
+        payload: { channelId: "2.1", quality: "720p" },
+      })
+    ).json();
+
+    // Invalid quality override is rejected with 400 and does not stop or retune the active stream
+    const invalidAttempt = await app.inject({
+      method: "POST",
+      url: `/api/watch/${ctrl.leaseId}/channel`,
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${ctrl.token}`,
+      },
+      payload: { channelId: "4.1", quality: "mobile" },
+    });
+    expect(invalidAttempt.statusCode).toBe(400);
+    expect(retuneSpy).not.toHaveBeenCalled();
+    expect(stopSpy).not.toHaveBeenCalled();
+
+    const hbAfterInvalid = await app.inject({
+      method: "POST",
+      url: `/api/watch/${ctrl.leaseId}/heartbeat`,
+      headers: { authorization: `Bearer ${ctrl.token}` },
+    });
+    expect(hbAfterInvalid.statusCode).toBe(200);
+    expect(hbAfterInvalid.json()).toMatchObject({
+      channelId: "2.1",
+      quality: "720p",
+      generation: ctrl.generation,
+    });
+
+    // Valid quality override reaches driver.retune and updates the returned session
+    const validOverride = await app.inject({
+      method: "POST",
+      url: `/api/watch/${ctrl.leaseId}/channel`,
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${ctrl.token}`,
+      },
+      payload: { channelId: "4.1", quality: "360p" },
+    });
+    expect(validOverride.statusCode).toBe(200);
+    const updated = validOverride.json();
+    expect(updated).toMatchObject({
+      leaseId: ctrl.leaseId,
+      channelId: "4.1",
+      quality: "360p",
+    });
+    expect(updated.generation).not.toBe(ctrl.generation);
+    expect(retuneSpy).toHaveBeenCalledTimes(1);
+    expect(retuneSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        leaseId: ctrl.leaseId,
+        channelId: "4.1",
+        quality: "360p",
+      }),
+    );
+  });
+
   it("allows controller to change quality via POST /api/watch/:leaseId/quality and rejects follower with 403", async () => {
     const { runtime } = createFakeRuntime();
     app = createApp({ runtime });

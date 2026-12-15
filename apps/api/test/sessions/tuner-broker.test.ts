@@ -1307,6 +1307,70 @@ describe("TunerBroker", () => {
     broker.dispose();
   });
 
+  it("applies valid quality overrides in changeChannel and rejects invalid quality without stopping the stream", async () => {
+    const clock = new FakeClock();
+    const driver = new FakeStreamDriver();
+    const broker = new TunerBroker({
+      tunerIds: ["tuner0", "tuner1"],
+      driver,
+      clock,
+    });
+
+    const controller = await broker.tune({ channelId: "5.1", quality: "720p" });
+    const follower = await broker.tune({ channelId: "5.1" });
+    if (!controller.ok || !follower.ok) {
+      throw new Error("expected initial tunes to succeed");
+    }
+
+    // Invalid quality override is rejected without mutating or stopping the active stream
+    const badChange = await broker.changeChannel(controller.session.viewerToken, "7.1", {
+      quality: "mobile" as HlsVariant,
+    });
+    expect(badChange).toEqual({ ok: false, reason: "invalid" });
+    expect(driver.retuneCalls).toHaveLength(0);
+    expect(driver.stopCalls).toHaveLength(0);
+    expect(broker.getSession(controller.session.viewerToken)).toMatchObject({
+      channelId: "5.1",
+      quality: "720p",
+      generation: controller.session.generation,
+    });
+
+    // Controller channel change with valid quality override passes quality to driver and updates lease/session
+    const retuned = await broker.changeChannel(controller.session.viewerToken, "7.1", {
+      quality: "360p",
+    });
+    expect(retuned.ok).toBe(true);
+    if (!retuned.ok) {
+      throw new Error("expected controller changeChannel with quality override to succeed");
+    }
+    expect(retuned.session.channelId).toBe("7.1");
+    expect(retuned.session.quality).toBe("360p");
+    expect(driver.retuneCalls).toHaveLength(1);
+    expect(driver.retuneCalls[0]).toMatchObject({
+      leaseId: controller.session.leaseId,
+      channelId: "7.1",
+      quality: "360p",
+    });
+
+    // Follower switching to an inactive channel with valid quality override starts the new stream with that quality
+    const followerMoved = await broker.changeChannel(follower.session.viewerToken, "9.1", {
+      quality: "540p",
+    });
+    expect(followerMoved.ok).toBe(true);
+    if (!followerMoved.ok) {
+      throw new Error("expected follower changeChannel with quality override to succeed");
+    }
+    expect(followerMoved.session.channelId).toBe("9.1");
+    expect(followerMoved.session.quality).toBe("540p");
+    expect(driver.startCalls).toHaveLength(2);
+    expect(driver.startCalls[1]).toMatchObject({
+      channelId: "9.1",
+      quality: "540p",
+    });
+
+    broker.dispose();
+  });
+
   it("reconciles setExternalOccupiedTuners against broker-leased tuners before denying or reclaiming", async () => {
     const clock = new FakeClock();
     const driver = new FakeStreamDriver();

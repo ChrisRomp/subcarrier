@@ -2049,4 +2049,167 @@ describe("createWatchSessionController", () => {
       vi.useRealTimers();
     }
   });
+
+  it("keeps heartbeats alive during a slow quality retune and ignores stale heartbeat responses after retune", async () => {
+    vi.useFakeTimers();
+    try {
+      const storage = createMemoryStorage();
+      const coordinator = createStubCoordinator();
+      const retuneDeferred = createDeferred<HeartbeatResponse>();
+      const secondHbDeferred = createDeferred<HeartbeatResponse>();
+      let secondHbSignal: AbortSignal | undefined;
+
+      const api = createStubApi({
+        switchChannel: vi.fn().mockResolvedValueOnce(
+          makeSession({
+            channelId: "5.1",
+            quality: "720p",
+            generation: "gen-1",
+            heartbeatIntervalMs: 15_000,
+          }),
+        ),
+        changeControllerQuality: vi.fn().mockImplementationOnce(() => retuneDeferred.promise),
+        heartbeat: vi
+          .fn()
+          .mockResolvedValueOnce(
+            makeHeartbeat({
+              channelId: "5.1",
+              quality: "720p",
+              generation: "gen-1",
+              heartbeatIntervalMs: 15_000,
+            }),
+          )
+          .mockImplementationOnce((_leaseId, _token, opts) => {
+            secondHbSignal = opts?.signal;
+            return secondHbDeferred.promise;
+          }),
+      });
+
+      const controller = createWatchSessionController({ api, storage, coordinator });
+      await controller.selectChannel("5.1", "720p");
+
+      // Start a slow quality retune that remains pending beyond 30s
+      const retunePromise = controller.selectQuality("360p");
+      expect(controller.getState().isTuning).toBe(true);
+      expect(controller.getState().session?.quality).toBe("720p");
+
+      // First heartbeat fires at 15s while quality retune is still in-flight
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(api.heartbeat).toHaveBeenCalledTimes(1);
+      expect(api.heartbeat).toHaveBeenLastCalledWith(
+        "lease-1",
+        "tok-1",
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      );
+      expect(controller.getState().session?.quality).toBe("720p");
+      expect(controller.getState().isTuning).toBe(true);
+
+      // Second heartbeat fires at 30s and stays in-flight past 30s
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(api.heartbeat).toHaveBeenCalledTimes(2);
+      expect(secondHbSignal?.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(controller.getState().session?.quality).toBe("720p");
+      expect(controller.getState().isTuning).toBe(true);
+
+      // Quality retune resolves to new quality/generation
+      retuneDeferred.resolve(
+        makeHeartbeat({
+          channelId: "5.1",
+          quality: "360p",
+          generation: "gen-2",
+          hlsUrl: "/hls/lease-1/gen-2/master.m3u8",
+          heartbeatIntervalMs: 15_000,
+        }),
+      );
+      await retunePromise;
+
+      expect(controller.getState().isTuning).toBe(false);
+      expect(controller.getState().session?.quality).toBe("360p");
+      expect(controller.getState().session?.generation).toBe("gen-2");
+      expect(controller.getState().session?.hlsUrl).toBe("/hls/lease-1/gen-2/master.m3u8");
+      expect(secondHbSignal?.aborted).toBe(true);
+
+      // Late resolution of the old heartbeat must not overwrite the new generation or quality
+      secondHbDeferred.resolve(
+        makeHeartbeat({
+          channelId: "5.1",
+          quality: "720p",
+          generation: "gen-1",
+          hlsUrl: "/hls/lease-1/gen-1/master.m3u8",
+          heartbeatIntervalMs: 15_000,
+        }),
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(controller.getState().session?.quality).toBe("360p");
+      expect(controller.getState().session?.generation).toBe("gen-2");
+      expect(loadStoredSession(storage)?.quality).toBe("360p");
+      expect(loadStoredSession(storage)?.generation).toBe("gen-2");
+
+      controller.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not revive a stopped session when a pending quality retune resolves after stop()", async () => {
+    vi.useFakeTimers();
+    try {
+      const storage = createMemoryStorage();
+      const coordinator = createStubCoordinator();
+      const retuneDeferred = createDeferred<HeartbeatResponse>();
+
+      const api = createStubApi({
+        switchChannel: vi.fn().mockResolvedValueOnce(
+          makeSession({
+            channelId: "5.1",
+            quality: "720p",
+            generation: "gen-1",
+            heartbeatIntervalMs: 15_000,
+          }),
+        ),
+        changeControllerQuality: vi.fn().mockImplementationOnce(() => retuneDeferred.promise),
+      });
+
+      const controller = createWatchSessionController({ api, storage, coordinator });
+      await controller.selectChannel("5.1", "720p");
+
+      const retunePromise = controller.selectQuality("540p");
+      expect(controller.getState().isTuning).toBe(true);
+
+      // User stops watching while the quality retune is still pending
+      await controller.stop();
+      expect(api.leave).toHaveBeenCalledWith("lease-1", "tok-1");
+      expect(controller.getState().session).toBeNull();
+      expect(controller.getState().isTuning).toBe(false);
+      expect(loadStoredSession(storage)).toBeNull();
+
+      // Late resolution of the superseded quality retune must be ignored
+      retuneDeferred.resolve(
+        makeHeartbeat({
+          channelId: "5.1",
+          quality: "540p",
+          generation: "gen-2",
+          hlsUrl: "/hls/lease-1/gen-2/master.m3u8",
+          heartbeatIntervalMs: 15_000,
+        }),
+      );
+      await retunePromise;
+
+      expect(controller.getState().session).toBeNull();
+      expect(controller.getState().isTuning).toBe(false);
+      expect(loadStoredSession(storage)).toBeNull();
+
+      // No heartbeats should fire after stop()
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(api.heartbeat).not.toHaveBeenCalled();
+
+      controller.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
