@@ -40,12 +40,23 @@ docker build -t subcarrier:local .
 docker run --rm -p 127.0.0.1:8080:8080 subcarrier:local
 ```
 
-Compose publishes the container's port through `SUBCARRIER_HOST_BIND` and `SUBCARRIER_HOST_PORT`. Copy `.env.example` to `.env`; the example defaults to loopback. To make the service reachable over Tailscale, set `SUBCARRIER_HOST_BIND` in that local, ignored `.env` file to the Tailscale IPv4 address assigned to the host (the `100.x.y.z` notation is only a placeholder, not a value to use literally), then run:
+Compose publishes the container's port through `SUBCARRIER_HOST_BIND` and `SUBCARRIER_HOST_PORT`. Copy `.env.example` to `.env`; the example defaults to loopback.
+
+On Linux with native Docker, binding directly to a Tailscale IPv4 address can limit the published port to that interface:
 
 ```sh
-docker compose up --build
+SUBCARRIER_HOST_BIND=<tailscale-ip> docker compose up --build
 ```
 
-The host-side Docker port binding is what selects the Tailscale-facing interface. The application inside the container listens on `0.0.0.0:8080`; a container cannot directly own the host's Tailscale interface. The equivalent direct Docker mapping is `docker run --rm -p <tailscale-ip>:8080:8080 subcarrier:local` after replacing the placeholder with the host's assigned address. Ensure the chosen host port is available and permitted by the host firewall.
+On macOS Docker engines such as Colima, the Tailscale address belongs to the macOS host rather than the Docker VM, so a direct `-p 100.x.y.z:8080:8080` bind fails with `cannot assign requested address`. Keep Docker on `127.0.0.1:8080` and proxy that loopback service to the tailnet with Tailscale Serve:
+
+```sh
+docker compose up -d --build
+tailscale serve --bg --yes --http 8080 http://127.0.0.1:8080
+```
+
+Open `http://<machine-magicdns-name>:8080/` from a tailnet device. Tailnet access is authenticated by Tailscale itself, while Tailscale Serve matches HTTP routes by the machine's MagicDNS hostname, so use that name rather than the raw `100.x.y.z` address in the browser. To stop only the Serve route, run `tailscale serve --http=8080 off`.
+
+The host-side Docker port binding is what selects the direct published interface when that address exists in the Docker host network namespace. The application inside the container listens on `0.0.0.0:8080`. Neither a direct host-address bind nor a Serve route changes the repository's safe loopback default.
 
 The baseline CI workflow runs lint, typecheck, unit tests, build, and the Playwright smoke test.
