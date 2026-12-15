@@ -32,7 +32,7 @@ The current implementation targets one HDHomeRun device and does not provide DVR
 
 ## Configuration
 
-Copy `.env.example` to `.env` and configure these values locally:
+Copy `.env.example` to `.env` and replace the HDHomeRun placeholder. `HDHOMERUN_URL` is the only required application setting for live-TV operation; every other setting shown below is optional and may be omitted to use its default.
 
 ```env
 HDHOMERUN_URL=http://hdhr.example.test
@@ -43,13 +43,41 @@ SUBCARRIER_HOST_PORT=8080
 TRUST_PROXY=loopback,uniquelocal
 ```
 
-- `HDHOMERUN_URL`: the tuner's local base URL. It must be an HTTP(S) origin without a path.
-- `HDHR_TRANSCODE_PROFILE`: `none` by default. Select `mobile` only for HDHomeRun EXTEND hardware when using its device-side transcoder.
-- `FAVORITE_CHANNELS`: comma-separated virtual channel numbers to mark as favorites. The UI orders favorites numerically; HDHomeRun lineup favorites are retained as well.
-- `SUBCARRIER_HOST_BIND` / `SUBCARRIER_HOST_PORT`: host-side Docker port publication.
-- `TRUST_PROXY`: forwarded-header trust policy for the reverse proxy in front of the container. The example supports a host-local bridge/VM proxy; use an explicit proxy IP/CIDR for another topology. Numeric hop counts are intentionally rejected because Fastify 5 does not apply them consistently to forwarded host/protocol headers.
+- `HDHOMERUN_URL`: **required for live TV**. The tuner's local base URL; it must be an HTTP(S) origin without a path. If omitted, the container starts but reports itself as unconfigured.
+- `HDHR_TRANSCODE_PROFILE`: optional; default `none`. Select `mobile` (or another documented HDHomeRun profile) only when the tuner supports device-side transcoding, such as an HDHomeRun EXTEND. The current default performs the browser ladder transcode in FFmpeg on the app host.
+- `FAVORITE_CHANNELS`: optional; default empty. The app automatically imports favorites marked in the HDHomeRun lineup (`Favorite: 1`). This setting adds other channel numbers to that favorite set. The UI sorts favorites numerically; this variable does not establish custom ordering.
+- `SUBCARRIER_HOST_BIND` / `SUBCARRIER_HOST_PORT`: optional Compose-only values; defaults `127.0.0.1` / `8080`.
+- `TRUST_PROXY`: optional; app-process default `false`, Compose default `loopback,uniquelocal`. Set it only to the reverse-proxy peers/CIDRs that may supply forwarded host/protocol headers. Numeric hop counts are intentionally rejected because Fastify 5 does not apply them consistently to forwarded host/protocol headers.
 
-The app has no authentication of its own. Anyone who can reach the published port can consume one of the available tuner streams, so restrict access at the network, firewall, proxy, or access-control layer.
+The other runtime settings are optional and normally keep their defaults:
+
+| Setting | Default | Purpose |
+|---|---:|---|
+| `HOST` | `0.0.0.0` | Address the app process listens on inside the container. |
+| `PORT` | `8080` | Internal app port. |
+| `HDHR_API_BASE_URL` | `https://api.hdhomerun.com` | Base origin for guide requests. |
+| `HDHR_REQUEST_TIMEOUT_MS` | `5000` | HDHomeRun/guide HTTP timeout. |
+| `STREAM_OPEN_TIMEOUT_MS` | `15000` | Maximum wait for a new FFmpeg HLS generation to become ready. |
+| `GUIDE_REFRESH_INTERVAL_MS` | `900000` | Normal guide refresh interval (15 minutes). |
+| `HLS_ROOT` | `/tmp/subcarrier/hls` | Disposable generated-playlist root. |
+| `STREAM_HEARTBEAT_INTERVAL_MS` | `15000` | Browser viewer heartbeat interval. |
+| `STREAM_IDLE_TIMEOUT_MS` | `30000` | Viewer expiry; must be greater than the heartbeat interval. |
+| `STREAM_IDLE_GRACE_MS` | `5000` | Delay before the last viewer's idle tuner is released. |
+| `FFMPEG_BIN` | `ffmpeg` | FFmpeg executable path/name. |
+
+Only `HDHOMERUN_URL` is required for live-TV operation. Omitted optional values use the defaults above.
+
+> [!WARNING]
+> The app has no authentication of its own. Anyone who can reach the published port can consume one of the available tuner streams, so restrict access at the network, firewall, proxy, or access-control layer.
+
+## Transcoding and hardware acceleration
+
+Subcarrier supports two possible stages of transcoding:
+
+1. **HDHomeRun device-side:** If `HDHR_TRANSCODE_PROFILE` is set to a supported EXTEND profile such as `mobile`, the tuner returns H.264 at that profile. This reduces the app host's decode/transcode workload but does not eliminate FFmpeg processing; Subcarrier still packages and produces browser HLS variants.
+2. **App-host FFmpeg:** FFmpeg converts the incoming stream to browser-compatible H.264 plus stereo AAC and creates the 720p, 540p, and 360p HLS variants. The current container command uses CPU software encoding (`libx264`) and does not select a GPU encoder.
+
+Intel Quick Sync, VA-API, NVENC, and other hardware encoders are **not enabled by the current implementation**. A compatible deployment could expose a Linux GPU device such as `/dev/dri/renderD128` to the container, but access to the device alone is not sufficient: the runtime image, FFmpeg build, encoder selection, scaling path, device permissions, and hardware error fallback would all need implementation and testing. Do not add a GPU device binding expecting it to activate automatically.
 
 ## Run with Docker Compose
 

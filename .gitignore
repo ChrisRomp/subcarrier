@@ -4,6 +4,7 @@ node_modules/
 coverage/
 playwright-report/
 test-results/
+spikes/**/.out/
 .npm-cache/
 .env
 .env.*
