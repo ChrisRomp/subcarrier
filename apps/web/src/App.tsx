@@ -57,8 +57,9 @@ export default function App() {
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [quality, setQuality] = useState<QualityOption>(DEFAULT_QUALITY);
   const [searchQuery, setSearchQuery] = useState("");
-  const [favoritesOnly, setFavoritesOnly] = useState(false);
+  const [favoritesOnly, setFavoritesOnly] = useState(true);
 
+  const hasAppliedDefaultFilterRef = useRef(false);
   const controllerRef = useRef<WatchSessionController | null>(null);
 
   const refreshTuners = useCallback(async () => {
@@ -91,6 +92,12 @@ export default function App() {
         }
         setDevice(data.device);
         setChannels(data.channels);
+        if (!hasAppliedDefaultFilterRef.current) {
+          hasAppliedDefaultFilterRef.current = true;
+          if (data.defaultChannelFilter === "all") {
+            setFavoritesOnly(false);
+          }
+        }
         setGuideStatus(data.guideStatus);
         setGuideError(data.guideError);
         setCatalogError(null);
@@ -160,6 +167,11 @@ export default function App() {
       }
     };
   }, [api, refreshTuners]);
+
+  const handleFavoritesOnlyChange = useCallback((next: boolean) => {
+    hasAppliedDefaultFilterRef.current = true;
+    setFavoritesOnly(next);
+  }, []);
 
   const handleSelectChannel = useCallback((channel: ChannelItem) => {
     setCatalogError(null);
@@ -271,7 +283,7 @@ export default function App() {
           guideStatus={guideStatus}
           guideError={guideError}
           onSearchChange={setSearchQuery}
-          onFavoritesOnlyChange={setFavoritesOnly}
+          onFavoritesOnlyChange={handleFavoritesOnlyChange}
           onSelectChannel={handleSelectChannel}
         />
       </main>

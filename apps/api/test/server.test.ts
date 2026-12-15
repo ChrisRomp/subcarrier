@@ -213,6 +213,7 @@ describe("startServer", () => {
         shutdown: async () => {},
       },
       heartbeatIntervalMs: 15_000,
+      defaultChannelFilter: "favorites",
       close: closeSpy,
     };
 

@@ -98,6 +98,17 @@ export function VideoPlayer({
     void adapterRef.current?.play();
   };
 
+  const handleJumpToLive = () => {
+    void adapterRef.current?.jumpToLive();
+  };
+
+  const handlePlaybackRateChange = () => {
+    const video = videoRef.current;
+    if (video && video.playbackRate !== 1) {
+      video.playbackRate = 1;
+    }
+  };
+
   const currentProgram = channel?.current ?? null;
   const nextProgram = channel?.next ?? null;
 
@@ -108,7 +119,9 @@ export function VideoPlayer({
           ref={videoRef}
           className="video-element"
           controls={Boolean(session)}
+          controlsList="noplaybackrate"
           playsInline
+          onRateChange={handlePlaybackRateChange}
         />
 
         {!session && !isTuning && (
@@ -194,13 +207,23 @@ export function VideoPlayer({
             </div>
 
             {session && (
-              <button
-                type="button"
-                className="stop-btn"
-                onClick={onStop}
-              >
-                Stop watching
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="live-btn"
+                  disabled={isTuning}
+                  onClick={handleJumpToLive}
+                >
+                  Jump to live
+                </button>
+                <button
+                  type="button"
+                  className="stop-btn"
+                  onClick={onStop}
+                >
+                  Stop watching
+                </button>
+              </>
             )}
           </div>
         </div>

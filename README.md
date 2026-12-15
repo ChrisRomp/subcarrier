@@ -30,6 +30,16 @@ Subcarrier is a self-hosted web player for live TV from an HDHomeRun tuner. It p
 
 The current implementation targets one HDHomeRun device and does not provide DVR, recording, a full guide grid, DLNA, or device-configuration controls.
 
+## Screenshots
+
+### Idle screen
+
+![Subcarrier idle screen with favorite channels selected](docs/screenshots/idle.png)
+
+### Live playback
+
+![Subcarrier live playback screen](docs/screenshots/playback.png)
+
 ## Configuration
 
 Copy `.env.example` to `.env` and replace the HDHomeRun placeholder. `HDHOMERUN_URL` is the only required application setting for live-TV operation; every other setting shown below is optional and may be omitted to use its default.
@@ -38,6 +48,7 @@ Copy `.env.example` to `.env` and replace the HDHomeRun placeholder. `HDHOMERUN_
 HDHOMERUN_URL=http://hdhr.example.test
 HDHR_TRANSCODE_PROFILE=none
 FAVORITE_CHANNELS=2.1,4.1,7.1
+DEFAULT_CHANNEL_FILTER=favorites
 SUBCARRIER_HOST_BIND=127.0.0.1
 SUBCARRIER_HOST_PORT=8080
 TRUST_PROXY=loopback,uniquelocal
@@ -46,6 +57,7 @@ TRUST_PROXY=loopback,uniquelocal
 - `HDHOMERUN_URL`: **required for live TV**. The tuner's local base URL; it must be an HTTP(S) origin without a path. If omitted, the container starts but reports itself as unconfigured.
 - `HDHR_TRANSCODE_PROFILE`: optional; default `none`. Select `mobile` (or another documented HDHomeRun profile) only when the tuner supports device-side transcoding, such as an HDHomeRun EXTEND. The current default performs the browser ladder transcode in FFmpeg on the app host.
 - `FAVORITE_CHANNELS`: optional; default empty. The app automatically imports favorites marked in the HDHomeRun lineup (`Favorite: 1`). This setting adds other channel numbers to that favorite set. The UI sorts favorites numerically; this variable does not establish custom ordering.
+- `DEFAULT_CHANNEL_FILTER`: optional; default `favorites`. Controls which channel list filter tab is selected when opening the web UI (`favorites` or `all`).
 - `SUBCARRIER_HOST_BIND` / `SUBCARRIER_HOST_PORT`: optional Compose-only values; defaults `127.0.0.1` / `8080`.
 - `TRUST_PROXY`: optional; app-process default `false`, Compose default `loopback,uniquelocal`. Set it only to the reverse-proxy peers/CIDRs that may supply forwarded host/protocol headers. Numeric hop counts are intentionally rejected because Fastify 5 does not apply them consistently to forwarded host/protocol headers.
 

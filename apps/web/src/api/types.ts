@@ -34,9 +34,12 @@ export interface ChannelItem {
   next: GuideProgram | null;
 }
 
+export type DefaultChannelFilter = "favorites" | "all";
+
 export interface ChannelsResponse {
   device: DeviceInfo | null;
   channels: ChannelItem[];
+  defaultChannelFilter: DefaultChannelFilter;
   catalogUpdatedAt: number | null;
   guideUpdatedAt: number | null;
   guideStatus: "ok" | "degraded" | "unavailable" | "unconfigured";

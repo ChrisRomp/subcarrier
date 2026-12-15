@@ -6,10 +6,17 @@ import {
   type QualityOption,
 } from "./quality.js";
 
+export interface TimeRangesLike {
+  readonly length: number;
+  start(index: number): number;
+  end(index: number): number;
+}
+
 export interface VideoElementLike {
   src: string;
   currentTime: number;
   readonly seeking?: boolean;
+  readonly seekable?: TimeRangesLike;
   readonly error?: { code?: number; message?: string } | null;
   canPlayType(type: string): string;
   play(): Promise<void>;
@@ -22,12 +29,13 @@ export interface VideoElementLike {
 
 export interface HlsInstanceLike {
   readonly levels: readonly HlsLevelLike[];
+  readonly liveSyncPosition?: number | null;
   currentLevel: number;
   loadLevel: number;
   nextLevel: number;
   attachMedia(media: VideoElementLike): void;
   loadSource(url: string): void;
-  startLoad(): void;
+  startLoad(startPosition?: number): void;
   recoverMediaError(): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
   destroy(): void;
@@ -43,6 +51,7 @@ export interface PlayerAdapter {
   attach(video: VideoElementLike, callbacks: PlayerAdapterCallbacks): void;
   load(masterUrl: string, quality: QualityOption): Promise<void>;
   setQuality(quality: QualityOption): void;
+  jumpToLive(): Promise<void>;
   play(): Promise<void>;
   stop(): void;
   destroy(): void;
@@ -68,6 +77,7 @@ export interface HlsAdapterDeps {
 
 const DEFAULT_MAX_NETWORK_RECOVERY_ATTEMPTS = 2;
 const DEFAULT_MAX_MEDIA_RECOVERY_ATTEMPTS = 2;
+const LIVE_EDGE_UNAVAILABLE_MESSAGE = "The live edge is not available yet. Try again in a moment.";
 
 function getErrorName(err: unknown): string {
   if (err && typeof err === "object" && "name" in err) {
@@ -372,6 +382,37 @@ export function createHlsPlayerAdapter(deps: HlsAdapterDeps): PlayerAdapter {
         videoEl.src = nextUrl;
         void tryPlay(gen);
       }
+    },
+
+    async jumpToLive() {
+      const gen = loadGen;
+      let target: number | null | undefined = null;
+
+      try {
+        if (mode === "hlsjs" && hls) {
+          target = hls.liveSyncPosition;
+        } else if (mode === "native" && videoEl) {
+          target =
+            videoEl.seekable && videoEl.seekable.length > 0
+              ? videoEl.seekable.end(videoEl.seekable.length - 1)
+              : null;
+        }
+
+        if (!videoEl || typeof target !== "number" || !Number.isFinite(target) || target < 0) {
+          callbacks?.onError(LIVE_EDGE_UNAVAILABLE_MESSAGE);
+          return;
+        }
+
+        if (mode === "hlsjs" && hls) {
+          hls.startLoad(target);
+        }
+        videoEl.currentTime = target;
+      } catch {
+        callbacks?.onError(LIVE_EDGE_UNAVAILABLE_MESSAGE);
+        return;
+      }
+
+      await tryPlay(gen);
     },
 
     async play() {

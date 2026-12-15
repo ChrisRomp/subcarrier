@@ -7,6 +7,8 @@ const serverConfigSchema = z.object({
 });
 
 const CHANNEL_NUMBER_RE = /^[0-9]+(?:\.[0-9]+)?$/;
+export const DEFAULT_CHANNEL_FILTERS = ["favorites", "all"] as const;
+export type DefaultChannelFilter = (typeof DEFAULT_CHANNEL_FILTERS)[number];
 // Minimum headroom after STREAM_HEARTBEAT_INTERVAL_MS before STREAM_IDLE_TIMEOUT_MS:
 // 5s initial heartbeat timeout + 2s quick retry delay + 5s retry deadline + 1s safety margin.
 const MIN_HEARTBEAT_IDLE_HEADROOM_MS = 13_000;
@@ -117,6 +119,7 @@ const appConfigSchema = serverConfigSchema
     STREAM_OPEN_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(15_000),
     GUIDE_REFRESH_INTERVAL_MS: z.coerce.number().int().min(10_000).default(900_000),
     FAVORITE_CHANNELS: favoriteChannelsSchema,
+    DEFAULT_CHANNEL_FILTER: z.enum(DEFAULT_CHANNEL_FILTERS).default("favorites"),
     HLS_ROOT: z.string().trim().min(1).default("/tmp/subcarrier/hls"),
     STREAM_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().min(1_000).default(15_000),
     STREAM_IDLE_TIMEOUT_MS: z.coerce.number().int().min(1_000).default(30_000),
@@ -146,6 +149,7 @@ export interface AppConfig extends ServerConfig {
   streamOpenTimeoutMs: number;
   guideRefreshIntervalMs: number;
   favoriteChannels: string[];
+  defaultChannelFilter: DefaultChannelFilter;
   hlsRoot: string;
   streamHeartbeatIntervalMs: number;
   streamIdleTimeoutMs: number;
@@ -172,6 +176,7 @@ export function loadAppConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     streamOpenTimeoutMs: config.STREAM_OPEN_TIMEOUT_MS,
     guideRefreshIntervalMs: config.GUIDE_REFRESH_INTERVAL_MS,
     favoriteChannels: config.FAVORITE_CHANNELS,
+    defaultChannelFilter: config.DEFAULT_CHANNEL_FILTER,
     hlsRoot: config.HLS_ROOT,
     streamHeartbeatIntervalMs: config.STREAM_HEARTBEAT_INTERVAL_MS,
     streamIdleTimeoutMs: config.STREAM_IDLE_TIMEOUT_MS,

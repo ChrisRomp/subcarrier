@@ -504,6 +504,7 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
           current: ch.current,
           next: ch.next,
         })),
+        defaultChannelFilter: active.defaultChannelFilter,
         catalogUpdatedAt: snapshot.catalogUpdatedAt,
         guideUpdatedAt: snapshot.guideUpdatedAt,
         guideStatus: snapshot.guideStatus,
