@@ -487,4 +487,41 @@ describe("CatalogService", () => {
     expect(getLineup).toHaveBeenCalledTimes(1);
     expect(getGuide).not.toHaveBeenCalled();
   });
+
+  it("isolates cached guide state by cloning program objects and filter arrays in snapshots", async () => {
+    const nowMs = 1765758600 * 1_000;
+    const { client } = createFixtureClient({ clock: () => nowMs });
+    const service = createCatalogService({ client, clock: () => nowMs });
+
+    const first = await service.refreshCatalog();
+    const ch4 = first.channels.find((ch) => ch.guideNumber === "4.1");
+    expect(ch4).toBeDefined();
+    expect(ch4?.current?.title).toBe("Evening News");
+    expect(ch4?.current?.filters).toEqual(["News"]);
+    expect(ch4?.next?.title).toBe("Prime Documentary");
+    expect(ch4?.next?.filters).toEqual(["Documentary"]);
+
+    // Mutate returned snapshot objects and nested filter arrays in place.
+    ch4!.current!.title = "MUTATED CURRENT";
+    ch4!.current!.filters.push("InjectedCurrent");
+    ch4!.next!.title = "MUTATED NEXT";
+    ch4!.next!.filters.push("InjectedNext");
+    ch4!.programs[0]!.title = "MUTATED PROGRAM 0";
+    ch4!.programs[0]!.filters.push("InjectedProgram0");
+    ch4!.programs[1]!.title = "MUTATED PROGRAM 1";
+    ch4!.programs[1]!.filters.push("InjectedProgram1");
+    ch4!.programs.pop();
+
+    const fresh = service.getSnapshot();
+    const freshCh4 = fresh.channels.find((ch) => ch.guideNumber === "4.1");
+    expect(freshCh4?.programs).toHaveLength(3);
+    expect(freshCh4?.programs[0]?.title).toBe("Earlier Show");
+    expect(freshCh4?.programs[0]?.filters).toEqual([]);
+    expect(freshCh4?.programs[1]?.title).toBe("Evening News");
+    expect(freshCh4?.programs[1]?.filters).toEqual(["News"]);
+    expect(freshCh4?.current?.title).toBe("Evening News");
+    expect(freshCh4?.current?.filters).toEqual(["News"]);
+    expect(freshCh4?.next?.title).toBe("Prime Documentary");
+    expect(freshCh4?.next?.filters).toEqual(["Documentary"]);
+  });
 });

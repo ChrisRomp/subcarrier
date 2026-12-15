@@ -35,6 +35,21 @@ describe("formatApiError", () => {
       /only the active viewer controlling this tuner can change its channel/i,
     );
   });
+
+  it("maps 404 channel_not_found to a channel-unavailable message instead of session-ended wording", () => {
+    const message = formatApiError(404, "channel_not_found");
+    expect(message).toBe("That channel is no longer available. Select another channel.");
+    expect(message).not.toMatch(/viewing session ended/i);
+  });
+
+  it("preserves session-ended wording for other 404 responses", () => {
+    expect(formatApiError(404, "lease_not_found")).toBe(
+      "Your viewing session ended. Select a channel to start watching again.",
+    );
+    expect(formatApiError(404)).toBe(
+      "Your viewing session ended. Select a channel to start watching again.",
+    );
+  });
 });
 
 describe("createApiClient", () => {
@@ -115,23 +130,20 @@ describe("createApiClient", () => {
     expect(next.generation).toBe("gen-2");
   });
 
-  it("for follower channel change, creates new watch session first and then leaves old session", async () => {
-    const fetchMock = vi
-      .fn<typeof fetch>()
-      .mockResolvedValueOnce(
-        jsonResponse({
-          leaseId: "lease-2",
-          tunerId: "tuner1",
-          channelId: "9.1",
-          generation: "gen-9",
-          role: "controller",
-          hlsUrl: "/hls/lease-2/gen-9/master.m3u8",
-          token: "tok-new",
-          heartbeatIntervalMs: 5000,
-          viewerCount: 1,
-        }),
-      )
-      .mockResolvedValueOnce(jsonResponse({ ok: true, leaseId: "lease-1" }));
+  it("for follower channel change, only starts a new watch session and does not leave the old session", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      jsonResponse({
+        leaseId: "lease-2",
+        tunerId: "tuner1",
+        channelId: "9.1",
+        generation: "gen-9",
+        role: "controller",
+        hlsUrl: "/hls/lease-2/gen-9/master.m3u8",
+        token: "tok-new",
+        heartbeatIntervalMs: 5000,
+        viewerCount: 1,
+      }),
+    );
 
     const current: WatchSession = {
       leaseId: "lease-1",
@@ -148,12 +160,8 @@ describe("createApiClient", () => {
     const client = createApiClient(fetchMock);
     const next = await client.switchChannel(current, "9.1");
 
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0]![0]).toBe("/api/watch");
-    expect(fetchMock.mock.calls[1]![0]).toBe("/api/watch/lease-1/leave");
-    expect(new Headers(fetchMock.mock.calls[1]![1]?.headers).get("authorization")).toBe(
-      "Bearer tok-old",
-    );
     expect(next.leaseId).toBe("lease-2");
     expect(next.token).toBe("tok-new");
   });
@@ -201,6 +209,27 @@ describe("createApiClient", () => {
     await expect(
       client.heartbeat("lease-1", "tok-123", { signal: controller.signal }),
     ).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("parses 404 channel_not_found JSON error into ApiRequestError with channel-unavailable message", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValueOnce(
+      jsonResponse(
+        { error: { code: "channel_not_found", message: "Channel 99.1 not found" } },
+        404,
+      ),
+    );
+
+    const client = createApiClient(fetchMock);
+    const error = await client
+      .changeControllerChannel("lease-1", "tok-ctrl", "99.1")
+      .catch((err: unknown) => err);
+
+    expect(error).toBeInstanceOf(ApiRequestError);
+    expect(error).toMatchObject({
+      status: 404,
+      code: "channel_not_found",
+      message: "That channel is no longer available. Select another channel.",
+    });
   });
 
   it("matches backend contract types for ChannelsResponse timestamps and TunerItem fields", () => {

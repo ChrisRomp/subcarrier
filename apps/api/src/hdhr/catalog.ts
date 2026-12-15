@@ -54,6 +54,13 @@ function formatSafeGuideError(error: unknown): string {
   return "Guide refresh failed";
 }
 
+function cloneGuideProgram(program: HdhrGuideProgram): HdhrGuideProgram {
+  return {
+    ...program,
+    filters: [...program.filters],
+  };
+}
+
 export function createCatalogService(
   options: CatalogServiceOptions,
 ): CatalogService {
@@ -86,7 +93,7 @@ export function createCatalogService(
     const nowMs = clock();
     const channels: CatalogChannel[] = cachedLineup.map((channel) => {
       const guide = cachedGuideByChannel.get(channel.guideNumber);
-      const programs = guide ? [...guide.programs] : [];
+      const programs = guide ? guide.programs.map(cloneGuideProgram) : [];
       const { current, next } = selectCurrentAndNextPrograms(programs, nowMs);
 
       return {
@@ -94,8 +101,8 @@ export function createCatalogService(
         favorite: channel.favorite || favoriteSet.has(channel.guideNumber),
         affiliate: guide?.affiliate ?? null,
         imageUrl: guide?.imageUrl ?? null,
-        current,
-        next,
+        current: current ? cloneGuideProgram(current) : null,
+        next: next ? cloneGuideProgram(next) : null,
         programs,
       };
     });

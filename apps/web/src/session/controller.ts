@@ -1,5 +1,5 @@
 import { ApiRequestError, type ApiClient } from "../api/client.js";
-import type { WatchSession } from "../api/types.js";
+import type { HeartbeatResponse, WatchSession } from "../api/types.js";
 import {
   clearStoredSession,
   loadStoredSession,
@@ -33,6 +33,17 @@ export interface WatchSessionController {
   destroy(): void;
 }
 
+const HEARTBEAT_RETRY_DELAY_MS = 2_000;
+const HEARTBEAT_REQUEST_TIMEOUT_MS = 5_000;
+const POST_RETUNE_HEARTBEAT_DELAY_MS = 500;
+
+class HeartbeatTimeoutError extends Error {
+  constructor() {
+    super("Heartbeat request timed out.");
+    this.name = "HeartbeatTimeoutError";
+  }
+}
+
 export function createWatchSessionController(
   options: WatchSessionControllerOptions,
 ): WatchSessionController {
@@ -45,9 +56,18 @@ export function createWatchSessionController(
     reloadNonce: 0,
   };
 
+  interface DeferredInvalidation {
+    gen: number;
+    leaseId: string;
+    token: string;
+    error: ApiRequestError;
+  }
+
   let destroyed = false;
   let actionSeq = 0;
   let mutationGen = 0;
+  let lastLeaseRenewalAt: number | null = null;
+  let deferredInvalidation: DeferredInvalidation | null = null;
   let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
   let heartbeatAbort: AbortController | null = null;
   let restoreAbort: AbortController | null = null;
@@ -72,6 +92,27 @@ export function createWatchSessionController(
     }
   }
 
+  function consumeDeferredInvalidation(): DeferredInvalidation | null {
+    const pending = deferredInvalidation;
+    deferredInvalidation = null;
+    return pending;
+  }
+
+  function invalidateSession(errorMessage: string, extraPatch?: Partial<WatchSessionState>) {
+    mutationGen += 1;
+    lastLeaseRenewalAt = null;
+    deferredInvalidation = null;
+    stopHeartbeat();
+    coordinator.setActiveToken(null);
+    clearStoredSession(storage);
+    updateState({
+      ...extraPatch,
+      session: null,
+      errorMessage,
+    });
+    onTunersChanged?.();
+  }
+
   function stopHeartbeat() {
     if (heartbeatTimer !== null) {
       clearTimeout(heartbeatTimer);
@@ -83,18 +124,85 @@ export function createWatchSessionController(
     }
   }
 
-  function scheduleHeartbeat(expectedGen: number) {
+  function scheduleHeartbeat(expectedGen: number, maxDelayMs?: number) {
     stopHeartbeat();
     const active = state.session;
     if (destroyed || !active || active.heartbeatIntervalMs <= 0 || expectedGen !== mutationGen) {
       return;
     }
 
-    const delayMs = Math.max(100, active.heartbeatIntervalMs);
+    const targetDelayMs =
+      maxDelayMs !== undefined
+        ? Math.min(active.heartbeatIntervalMs, maxDelayMs)
+        : active.heartbeatIntervalMs;
+    const delayMs = Math.max(100, targetDelayMs);
     heartbeatTimer = setTimeout(() => {
       heartbeatTimer = null;
       void runHeartbeat(expectedGen);
     }, delayMs);
+  }
+
+  function requestHeartbeatWithDeadline(
+    leaseId: string,
+    token: string,
+    abort: AbortController,
+    timeoutMs: number,
+  ): Promise<HeartbeatResponse> {
+    return new Promise<HeartbeatResponse>((resolve, reject) => {
+      let settled = false;
+
+      const cleanup = () => {
+        clearTimeout(timer);
+        abort.signal.removeEventListener("abort", onAbort);
+      };
+
+      const finishResolve = (value: HeartbeatResponse) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        resolve(value);
+      };
+
+      const finishReject = (err: unknown) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+
+      const onAbort = () => {
+        finishReject(abort.signal.reason ?? new DOMException("Aborted", "AbortError"));
+      };
+
+      const timer = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        abort.abort();
+        reject(new HeartbeatTimeoutError());
+      }, timeoutMs);
+
+      if (abort.signal.aborted) {
+        onAbort();
+        return;
+      }
+
+      abort.signal.addEventListener("abort", onAbort, { once: true });
+
+      try {
+        api
+          .heartbeat(leaseId, token, { signal: abort.signal })
+          .then(finishResolve, finishReject);
+      } catch (err) {
+        finishReject(err);
+      }
+    });
   }
 
   async function runHeartbeat(expectedGen: number) {
@@ -105,12 +213,16 @@ export function createWatchSessionController(
 
     const abort = new AbortController();
     heartbeatAbort = abort;
+    const requestStartedAt = Date.now();
 
     try {
-      const hb = await api.heartbeat(active.leaseId, active.token, {
-        signal: abort.signal,
-      });
-      if (destroyed || abort.signal.aborted || expectedGen !== mutationGen) {
+      const hb = await requestHeartbeatWithDeadline(
+        active.leaseId,
+        active.token,
+        abort,
+        HEARTBEAT_REQUEST_TIMEOUT_MS,
+      );
+      if (destroyed || abort.signal.aborted || expectedGen !== mutationGen || heartbeatAbort !== abort) {
         return;
       }
 
@@ -124,29 +236,38 @@ export function createWatchSessionController(
         ...hb,
         token: current.token,
       };
+      lastLeaseRenewalAt = requestStartedAt;
       saveStoredSession(storage, updated);
       updateState({ session: updated });
-      scheduleHeartbeat(expectedGen);
+      scheduleHeartbeat(expectedGen, updated.heartbeatIntervalMs - (Date.now() - requestStartedAt));
     } catch (err) {
-      if (destroyed || abort.signal.aborted || expectedGen !== mutationGen) {
+      const isTimeout = err instanceof HeartbeatTimeoutError;
+      if (
+        destroyed ||
+        expectedGen !== mutationGen ||
+        heartbeatAbort !== abort ||
+        (!isTimeout && abort.signal.aborted)
+      ) {
         return;
       }
 
       if (err instanceof ApiRequestError && (err.status === 401 || err.status === 404)) {
-        mutationGen += 1;
-        stopHeartbeat();
-        coordinator.setActiveToken(null);
-        clearStoredSession(storage);
-        updateState({
-          session: null,
-          errorMessage: err.message,
-        });
-        onTunersChanged?.();
+        if (state.isTuning) {
+          deferredInvalidation = {
+            gen: expectedGen,
+            leaseId: active.leaseId,
+            token: active.token,
+            error: err,
+          };
+          stopHeartbeat();
+          return;
+        }
+        invalidateSession(err.message);
         return;
       }
 
-      // Transient network/server error: keep trying on the next interval
-      scheduleHeartbeat(expectedGen);
+      // Transient network/server/timeout error: retry quickly before broker lease expiry
+      scheduleHeartbeat(expectedGen, HEARTBEAT_RETRY_DELAY_MS);
     } finally {
       if (heartbeatAbort === abort) {
         heartbeatAbort = null;
@@ -185,12 +306,16 @@ export function createWatchSessionController(
 
       const abort = new AbortController();
       restoreAbort = abort;
+      const requestStartedAt = Date.now();
 
       try {
-        const hb = await api.heartbeat(stored.leaseId, stored.token, {
-          signal: abort.signal,
-        });
-        if (destroyed || abort.signal.aborted || actionSeq !== startSeq) {
+        const hb = await requestHeartbeatWithDeadline(
+          stored.leaseId,
+          stored.token,
+          abort,
+          HEARTBEAT_REQUEST_TIMEOUT_MS,
+        );
+        if (destroyed || abort.signal.aborted || actionSeq !== startSeq || restoreAbort !== abort) {
           return;
         }
 
@@ -200,13 +325,32 @@ export function createWatchSessionController(
           ...hb,
           token: stored.token,
         };
+        lastLeaseRenewalAt = requestStartedAt;
+        deferredInvalidation = null;
         saveStoredSession(storage, restored);
         updateState({ session: restored });
-        scheduleHeartbeat(nextGen);
-      } catch {
-        if (!destroyed && !abort.signal.aborted && actionSeq === startSeq) {
-          coordinator.setActiveToken(null);
-          clearStoredSession(storage);
+        scheduleHeartbeat(nextGen, restored.heartbeatIntervalMs - (Date.now() - requestStartedAt));
+      } catch (err) {
+        const isTimeout = err instanceof HeartbeatTimeoutError;
+        if (
+          destroyed ||
+          actionSeq !== startSeq ||
+          restoreAbort !== abort ||
+          (!isTimeout && abort.signal.aborted)
+        ) {
+          return;
+        }
+
+        coordinator.setActiveToken(null);
+        clearStoredSession(storage);
+        if (isTimeout) {
+          updateState({
+            errorMessage:
+              "Unable to restore your previous viewing session. Please select a channel.",
+          });
+          void api.leave(stored.leaseId, stored.token).catch(() => {
+            // Best-effort cleanup in case the timed-out restore heartbeat succeeded server-side
+          });
         }
       } finally {
         if (restoreAbort === abort) {
@@ -233,8 +377,17 @@ export function createWatchSessionController(
 
       const mySeq = ++actionSeq;
       mutationGen += 1;
+      const switchGen = mutationGen;
+      deferredInvalidation = null;
       stopHeartbeat();
       abortRestore();
+      if (currentSession) {
+        const remainingMs =
+          lastLeaseRenewalAt !== null
+            ? Math.max(0, lastLeaseRenewalAt + currentSession.heartbeatIntervalMs - Date.now())
+            : 0;
+        scheduleHeartbeat(switchGen, remainingMs);
+      }
 
       updateState({
         errorMessage: null,
@@ -258,6 +411,8 @@ export function createWatchSessionController(
 
         mutationGen += 1;
         const nextGen = mutationGen;
+        lastLeaseRenewalAt = Date.now();
+        deferredInvalidation = null;
         coordinator.setActiveToken(nextSession.token);
         saveStoredSession(storage, nextSession);
         updateState({
@@ -266,32 +421,48 @@ export function createWatchSessionController(
           errorMessage: null,
         });
         onTunersChanged?.();
-        scheduleHeartbeat(nextGen);
+        scheduleHeartbeat(nextGen, currentSession ? POST_RETUNE_HEARTBEAT_DELAY_MS : undefined);
+
+        if (
+          currentSession &&
+          currentSession.role === "follower" &&
+          (nextSession.leaseId !== currentSession.leaseId ||
+            nextSession.token !== currentSession.token)
+        ) {
+          void api.leave(currentSession.leaseId, currentSession.token).catch(() => {
+            // Best-effort cleanup of old follower lease
+          });
+        }
       } catch (err) {
         if (destroyed || actionSeq !== mySeq) {
           return;
         }
 
+        const pendingInvalidation = consumeDeferredInvalidation();
+
         const isStaleSessionError =
           currentSession !== null &&
           err instanceof ApiRequestError &&
           (err.status === 401 ||
-            err.status === 404 ||
+            (err.status === 404 && err.code !== "channel_not_found") ||
             (currentSession.role === "controller" &&
               err.status === 502 &&
               err.code === "stream_error"));
 
+        const hasDeferredInvalidation =
+          pendingInvalidation !== null &&
+          pendingInvalidation.gen === switchGen &&
+          currentSession !== null &&
+          pendingInvalidation.leaseId === currentSession.leaseId &&
+          pendingInvalidation.token === currentSession.token;
+
         if (isStaleSessionError) {
-          mutationGen += 1;
-          stopHeartbeat();
-          coordinator.setActiveToken(null);
-          clearStoredSession(storage);
-          updateState({
-            session: null,
-            isTuning: false,
-            errorMessage: err.message,
-          });
-          onTunersChanged?.();
+          invalidateSession(err.message, { isTuning: false });
+          return;
+        }
+
+        if (hasDeferredInvalidation) {
+          invalidateSession(pendingInvalidation.error.message, { isTuning: false });
           return;
         }
 
@@ -303,7 +474,7 @@ export function createWatchSessionController(
               : "Unable to tune this channel. Please try again.",
         });
         if (state.session) {
-          scheduleHeartbeat(mutationGen);
+          scheduleHeartbeat(mutationGen, POST_RETUNE_HEARTBEAT_DELAY_MS);
         }
       }
     },
@@ -325,6 +496,8 @@ export function createWatchSessionController(
 
       actionSeq += 1;
       mutationGen += 1;
+      lastLeaseRenewalAt = null;
+      deferredInvalidation = null;
       stopHeartbeat();
       abortRestore();
 
@@ -361,6 +534,8 @@ export function createWatchSessionController(
       destroyed = true;
       actionSeq += 1;
       mutationGen += 1;
+      lastLeaseRenewalAt = null;
+      deferredInvalidation = null;
       stopHeartbeat();
       abortRestore();
       coordinator.close();

@@ -96,6 +96,40 @@ describe("app runtime configuration", () => {
     ).toThrow(/STREAM_IDLE_TIMEOUT_MS/i);
   });
 
+  it("requires at least 13000ms headroom between STREAM_HEARTBEAT_INTERVAL_MS and STREAM_IDLE_TIMEOUT_MS", () => {
+    const defaults = loadAppConfig({
+      HDHOMERUN_URL: "http://hdhr.example.test",
+    });
+    expect(defaults.streamIdleTimeoutMs - defaults.streamHeartbeatIntervalMs).toBe(15_000);
+    expect(defaults.streamIdleTimeoutMs - defaults.streamHeartbeatIntervalMs).toBeGreaterThanOrEqual(
+      13_000,
+    );
+
+    expect(() =>
+      loadAppConfig({
+        HDHOMERUN_URL: "http://hdhr.example.test",
+        STREAM_HEARTBEAT_INTERVAL_MS: "29000",
+        STREAM_IDLE_TIMEOUT_MS: "30000",
+      }),
+    ).toThrow(/STREAM_IDLE_TIMEOUT_MS/i);
+
+    expect(() =>
+      loadAppConfig({
+        HDHOMERUN_URL: "http://hdhr.example.test",
+        STREAM_HEARTBEAT_INTERVAL_MS: "18000",
+        STREAM_IDLE_TIMEOUT_MS: "30000",
+      }),
+    ).toThrow(/STREAM_IDLE_TIMEOUT_MS/i);
+
+    const exactBoundary = loadAppConfig({
+      HDHOMERUN_URL: "http://hdhr.example.test",
+      STREAM_HEARTBEAT_INTERVAL_MS: "17000",
+      STREAM_IDLE_TIMEOUT_MS: "30000",
+    });
+    expect(exactBoundary.streamHeartbeatIntervalMs).toBe(17_000);
+    expect(exactBoundary.streamIdleTimeoutMs).toBe(30_000);
+  });
+
   it("rejects HDHOMERUN_URL and HDHR_API_BASE_URL with paths, credentials, query, or fragment", () => {
     const badUrls = [
       "http://hdhr.example.test/subpath",

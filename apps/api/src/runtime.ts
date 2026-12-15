@@ -52,6 +52,7 @@ export interface StreamManagerLike {
   status(): StreamStatus[];
   status(leaseId: string): StreamStatus | null;
   status(leaseId: string, generationId: string): StreamStatus | null;
+  getOccupiedTuners?(): string[];
   shutdown(): Promise<void>;
 }
 
@@ -110,6 +111,8 @@ export function createRuntime(config: AppConfig): AppRuntime {
     readinessTimeoutMs: config.streamOpenTimeoutMs,
     onUnexpectedExit: (event) =>
       brokerRef.current?.handleStreamExit(event.leaseId, event.generationId),
+    onConfirmedStop: (event) =>
+      brokerRef.current?.handleConfirmedStop(event.leaseId, event.generationId),
   });
 
   const driver = createFfmpegStreamDriver(streamManager);
@@ -121,7 +124,13 @@ export function createRuntime(config: AppConfig): AppRuntime {
     heartbeatTimeoutMs: config.streamIdleTimeoutMs,
     getExternalOccupiedTuners: async () => {
       const statuses = await hdhrClient.getStatus();
-      return statuses.filter((entry) => entry.busy).map((entry) => entry.resource);
+      const occupied = new Set<string>(streamManager.getOccupiedTuners());
+      for (const entry of statuses) {
+        if (entry.busy) {
+          occupied.add(entry.resource);
+        }
+      }
+      return [...occupied];
     },
   });
   brokerRef.current = broker;

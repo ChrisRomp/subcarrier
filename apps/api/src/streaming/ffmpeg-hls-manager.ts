@@ -19,9 +19,11 @@ import {
   StreamConflictError,
   StreamNotFoundError,
   StreamReadinessError,
+  StreamStopError,
   StreamValidationError,
   type ChildProcessLike,
   type Clock,
+  type ConfirmedStreamStopEvent,
   type FfmpegHlsManagerOptions,
   type FsHelpers,
   type RetuneStreamRequest,
@@ -40,6 +42,8 @@ const DEFAULT_READINESS_TIMEOUT_MS = 15_000;
 const DEFAULT_READINESS_POLL_INTERVAL_MS = 100;
 const DEFAULT_STOP_GRACE_MS = 5_000;
 const DEFAULT_SIGKILL_TIMEOUT_MS = 1_000;
+const DEFAULT_LINGERING_RETRY_INTERVAL_MS = 5_000;
+const DEFAULT_MAX_LINGERING_RETRY_INTERVAL_MS = 60_000;
 const DEFAULT_CLEANUP_GRACE_MS = 15_000;
 
 const defaultSpawn: SpawnFn = (command, args, options) =>
@@ -92,6 +96,14 @@ interface PendingCleanup {
   timer: TimerHandle;
 }
 
+interface LingeringWatcher {
+  onExit: () => void;
+  onError: (err: Error) => void;
+  retryTimer: TimerHandle | null;
+  retryAttempts: number;
+  retryInFlight: boolean;
+}
+
 function assertPositiveInt(name: string, value: number): number {
   if (!Number.isInteger(value) || value < 1) {
     throw new StreamValidationError(`${name} must be a positive integer.`);
@@ -122,11 +134,14 @@ export class FfmpegHlsManager {
   private readonly logger: StreamLogger;
   private readonly randomHex?: () => string;
   private readonly onUnexpectedExit?: (event: UnexpectedStreamExitEvent) => void | Promise<void>;
+  private readonly onConfirmedStop?: (event: ConfirmedStreamStopEvent) => void | Promise<void>;
 
   private readonly activeLeases = new Map<string, ActiveGeneration>();
   private readonly retiredGenerations = new Map<string, ActiveGeneration>();
   private readonly startingGenerations = new Set<ActiveGeneration>();
   private readonly stoppingGenerations = new Set<ActiveGeneration>();
+  private readonly lingeringWatchers = new Map<ActiveGeneration, LingeringWatcher>();
+  private readonly sigkillEscalated = new WeakSet<ChildProcessLike>();
   private readonly inFlightLeases = new Set<string>();
   private readonly inFlightTuners = new Set<string>();
   private readonly pendingCleanups = new Set<PendingCleanup>();
@@ -168,6 +183,7 @@ export class FfmpegHlsManager {
     this.logger = options.logger ?? noopLogger;
     this.randomHex = options.randomHex;
     this.onUnexpectedExit = options.onUnexpectedExit;
+    this.onConfirmedStop = options.onConfirmedStop;
 
     // Eagerly validate tunerBaseUrl format at construction time.
     buildTunerStreamUrl({
@@ -255,8 +271,10 @@ export class FfmpegHlsManager {
       this.stoppingGenerations.add(previous);
       try {
         await this.stopChildProcess(previous.child);
-      } finally {
         this.stoppingGenerations.delete(previous);
+      } catch (err) {
+        this.retainLingeringStop(previous, err);
+        throw err;
       }
       previous.state = "stopped";
       if (this.shuttingDown) {
@@ -264,9 +282,21 @@ export class FfmpegHlsManager {
         await this.removeDirectorySafe(previous.generationDir);
         throw new StreamConflictError("Stream manager is shutting down.");
       }
-      this.scheduleDirectoryCleanup(previous);
 
-      const next = await this.launchGeneration(leaseId, request);
+      let next: ActiveGeneration;
+      try {
+        next = await this.launchGeneration(leaseId, request);
+      } catch (err) {
+        if (this.shuttingDown) {
+          this.releaseRetiredGeneration(previous);
+          await this.removeDirectorySafe(previous.generationDir);
+        } else {
+          this.scheduleDirectoryCleanup(previous);
+        }
+        throw err;
+      }
+
+      this.scheduleDirectoryCleanup(previous);
 
       this.logger.info("stream retuned", {
         leaseId,
@@ -294,36 +324,49 @@ export class FfmpegHlsManager {
         `Stream operation already in progress for lease "${validLeaseId}".`,
       );
     }
-    const record = this.activeLeases.get(validLeaseId);
-    if (expectedGenerationId !== undefined) {
-      if (!record || record.generationId !== expectedGenerationId) {
-        return;
-      }
-    }
+    const activeRecord = this.activeLeases.get(validLeaseId);
+    const stoppingRecord = [...this.stoppingGenerations].find(
+      (candidate) =>
+        candidate.leaseId === validLeaseId &&
+        (expectedGenerationId === undefined || candidate.generationId === expectedGenerationId),
+    );
+    const record =
+      activeRecord &&
+      (expectedGenerationId === undefined || activeRecord.generationId === expectedGenerationId)
+        ? activeRecord
+        : stoppingRecord;
     if (!record) {
       return;
     }
+    const isActive = record === activeRecord;
 
     this.inFlightLeases.add(validLeaseId);
     this.inFlightTuners.add(record.tunerId);
     try {
-      this.activeLeases.delete(validLeaseId);
-      record.stopping = true;
-      record.state = "stopping";
-      this.retainRetiredGeneration(record);
-      this.stoppingGenerations.add(record);
+      if (isActive) {
+        this.activeLeases.delete(validLeaseId);
+        record.stopping = true;
+        record.state = "stopping";
+        this.retainRetiredGeneration(record);
+        this.stoppingGenerations.add(record);
+      }
+      this.cancelLingeringRetryTimer(record);
       try {
         await this.stopChildProcess(record.child);
-      } finally {
-        this.stoppingGenerations.delete(record);
+      } catch (err) {
+        this.retainLingeringStop(record, err);
+        throw err;
       }
-      record.state = "stopped";
-      this.scheduleDirectoryCleanup(record);
 
-      this.logger.info("stream stopped", {
-        leaseId: validLeaseId,
-        generationId: record.generationId,
-      });
+      this.clearLingeringWatcher(record);
+      if (this.stoppingGenerations.delete(record)) {
+        record.state = "stopped";
+        this.scheduleDirectoryCleanup(record);
+        this.logger.info("stream stopped", {
+          leaseId: validLeaseId,
+          generationId: record.generationId,
+        });
+      }
     } finally {
       this.inFlightLeases.delete(validLeaseId);
       this.inFlightTuners.delete(record.tunerId);
@@ -348,11 +391,30 @@ export class FfmpegHlsManager {
     return [...this.activeLeases.values()].map((record) => this.toStatus(record));
   }
 
+  getOccupiedTuners(): string[] {
+    const occupied = new Set<string>(this.inFlightTuners);
+    for (const record of this.activeLeases.values()) {
+      occupied.add(record.tunerId);
+    }
+    for (const record of this.startingGenerations) {
+      occupied.add(record.tunerId);
+    }
+    for (const record of this.stoppingGenerations) {
+      occupied.add(record.tunerId);
+    }
+    return [...occupied];
+  }
+
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
 
+    for (const record of this.lingeringWatchers.keys()) {
+      this.cancelLingeringRetryTimer(record);
+    }
+
     const active = [...this.activeLeases.values()];
     this.activeLeases.clear();
+    const retired = [...this.retiredGenerations.values()];
     this.retiredGenerations.clear();
 
     const starting = [...this.startingGenerations];
@@ -365,35 +427,73 @@ export class FfmpegHlsManager {
       record.abortReadiness?.();
     }
 
-    await Promise.all([
+    const stopResults = await Promise.allSettled([
       ...active.map(async (record) => {
         record.stopping = true;
         record.state = "stopping";
-        await this.stopChildProcess(record.child);
+        this.stoppingGenerations.add(record);
+        try {
+          await this.stopChildProcess(record.child);
+        } catch (err) {
+          this.retainLingeringStop(record, err);
+          throw err;
+        }
+        this.stoppingGenerations.delete(record);
         record.state = "stopped";
         await this.removeDirectorySafe(record.generationDir);
       }),
       ...starting.map(async (record) => {
         record.stopping = true;
         record.state = "stopping";
-        await this.stopChildProcess(record.child);
+        this.stoppingGenerations.add(record);
+        try {
+          await this.stopChildProcess(record.child);
+        } catch (err) {
+          this.retainLingeringStop(record, err);
+          throw err;
+        }
+        this.stoppingGenerations.delete(record);
         record.state = "stopped";
         await this.removeDirectorySafe(record.generationDir);
       }),
       ...stopping.map(async (record) => {
-        await this.stopChildProcess(record.child);
+        try {
+          await this.stopChildProcess(record.child);
+        } catch (err) {
+          this.retainLingeringStop(record, err);
+          throw err;
+        }
+        this.clearLingeringWatcher(record);
+        this.stoppingGenerations.delete(record);
+        record.state = "stopped";
         await this.removeDirectorySafe(record.generationDir);
       }),
     ]);
 
     const pending = [...this.pendingCleanups];
     this.pendingCleanups.clear();
-    await Promise.all(
-      pending.map(async (entry) => {
+    const pendingDirs = new Set(pending.map((entry) => entry.dirPath));
+    const stoppingSet = new Set(stopping);
+    const unscheduledRetiredDirs = retired
+      .filter((record) => !stoppingSet.has(record) && !pendingDirs.has(record.generationDir))
+      .map((record) => record.generationDir);
+
+    await Promise.all([
+      ...pending.map(async (entry) => {
         this.clock.clearTimeout(entry.timer);
         await this.removeDirectorySafe(entry.dirPath);
       }),
+      ...unscheduledRetiredDirs.map(async (dirPath) => {
+        await this.removeDirectorySafe(dirPath);
+      }),
+    ]);
+
+    const firstFailure = stopResults.find(
+      (result): result is PromiseRejectedResult => result.status === "rejected",
     );
+    if (firstFailure) {
+      throw firstFailure.reason;
+    }
   }
 
   private isTunerBusy(tunerId: string): boolean {
@@ -401,6 +501,11 @@ export class FfmpegHlsManager {
       return true;
     }
     for (const record of this.activeLeases.values()) {
+      if (record.tunerId === tunerId) {
+        return true;
+      }
+    }
+    for (const record of this.stoppingGenerations) {
       if (record.tunerId === tunerId) {
         return true;
       }
@@ -522,7 +627,14 @@ export class FfmpegHlsManager {
     } catch (err) {
       record.stopping = true;
       record.state = "failed";
-      await this.stopChildProcess(record.child);
+      this.stoppingGenerations.add(record);
+      try {
+        await this.stopChildProcess(record.child);
+        this.stoppingGenerations.delete(record);
+      } catch (stopErr) {
+        this.retainLingeringStop(record, stopErr);
+        throw err;
+      }
       await this.removeDirectorySafe(record.generationDir);
       this.logger.warn("ffmpeg stream generation failed and rolled back", {
         leaseId,
@@ -669,15 +781,21 @@ export class FfmpegHlsManager {
           record.stopping = true;
           this.stoppingGenerations.add(record);
           this.inFlightTuners.add(record.tunerId);
-          void this.stopChildProcess(record.child).finally(() => {
-            this.stoppingGenerations.delete(record);
-            this.inFlightTuners.delete(record.tunerId);
-            if (!this.shuttingDown) {
-              this.scheduleDirectoryCleanup(record);
-            } else {
-              this.releaseRetiredGeneration(record);
-            }
-          });
+          void this.stopChildProcess(record.child).then(
+            () => {
+              this.stoppingGenerations.delete(record);
+              this.inFlightTuners.delete(record.tunerId);
+              if (!this.shuttingDown) {
+                this.scheduleDirectoryCleanup(record);
+              } else {
+                this.releaseRetiredGeneration(record);
+              }
+            },
+            (stopErr: unknown) => {
+              this.inFlightTuners.delete(record.tunerId);
+              this.retainLingeringStop(record, stopErr);
+            },
+          );
         }
       } else {
         this.logger.warn("ffmpeg stream exited unexpectedly", {
@@ -719,6 +837,7 @@ export class FfmpegHlsManager {
     };
 
     const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      record.child.off("error", onError);
       notifyUnexpectedExit(code, signal);
     };
 
@@ -751,16 +870,13 @@ export class FfmpegHlsManager {
       return Promise.resolve();
     }
 
-    return new Promise<void>((resolve) => {
+    return new Promise<void>((resolve, reject) => {
       let settled = false;
       let killTimer: TimerHandle | null = null;
       let hardTimeoutTimer: TimerHandle | null = null;
+      let signalingFailed = false;
 
-      const finish = () => {
-        if (settled) {
-          return;
-        }
-        settled = true;
+      const cleanup = () => {
         if (killTimer !== null) {
           this.clock.clearTimeout(killTimer);
           killTimer = null;
@@ -771,42 +887,253 @@ export class FfmpegHlsManager {
         }
         child.off("exit", onExit);
         child.off("error", onError);
-        resolve();
       };
 
-      const onExit = () => finish();
-      const onError = () => finish();
-
-      child.once("exit", onExit);
-      child.once("error", onError);
-
-      killTimer = this.clock.setTimeout(() => {
+      const resolveStop = () => {
         if (settled) {
           return;
         }
+        settled = true;
+        cleanup();
+        resolve();
+      };
+
+      const rejectStop = () => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        const detail = signalingFailed ? " (process signaling failed)" : "";
+        reject(
+          new StreamStopError(
+            `Timed out waiting for FFmpeg process exit (pid=${String(child.pid ?? "unknown")})${detail}.`,
+            child.pid ?? null,
+          ),
+        );
+      };
+
+      const isExited = () => child.exitCode !== null || child.signalCode !== null;
+
+      const onExit = () => resolveStop();
+      const onError = () => {
+        signalingFailed = true;
+      };
+
+      const escalateToSigkill = () => {
+        if (settled) {
+          return;
+        }
+        if (isExited()) {
+          resolveStop();
+          return;
+        }
+        this.sigkillEscalated.add(child);
         try {
           const sentKill = child.kill("SIGKILL");
           if (!sentKill) {
-            finish();
+            signalingFailed = true;
+          }
+        } catch {
+          signalingFailed = true;
+        }
+        if (isExited()) {
+          resolveStop();
+          return;
+        }
+        hardTimeoutTimer = this.clock.setTimeout(() => {
+          if (settled) {
             return;
           }
-          hardTimeoutTimer = this.clock.setTimeout(() => {
-            finish();
-          }, DEFAULT_SIGKILL_TIMEOUT_MS);
-        } catch {
-          finish();
-        }
-      }, this.stopGraceMs);
+          if (isExited()) {
+            resolveStop();
+            return;
+          }
+          rejectStop();
+        }, DEFAULT_SIGKILL_TIMEOUT_MS);
+      };
+
+      child.once("exit", onExit);
+      child.on("error", onError);
+
+      if (this.sigkillEscalated.has(child)) {
+        escalateToSigkill();
+        return;
+      }
+
+      killTimer = this.clock.setTimeout(escalateToSigkill, this.stopGraceMs);
 
       try {
-        const sent = child.kill("SIGTERM");
-        if (!sent) {
-          finish();
+        const sentTerm = child.kill("SIGTERM");
+        if (!sentTerm) {
+          signalingFailed = true;
         }
       } catch {
-        finish();
+        signalingFailed = true;
+      }
+      if (isExited()) {
+        resolveStop();
       }
     });
+  }
+
+  private retainLingeringStop(record: ActiveGeneration, err: unknown): void {
+    const rawMessage = err instanceof Error ? err.message : String(err);
+    const sanitizedError = redactSensitiveText(rawMessage, record.redactContext);
+    this.logger.error("failed to confirm ffmpeg process exit; keeping tuner reserved", {
+      leaseId: record.leaseId,
+      generationId: record.generationId,
+      tunerId: record.tunerId,
+      error: sanitizedError,
+    });
+
+    if (record.child.exitCode !== null || record.child.signalCode !== null) {
+      this.finalizeLingeringExit(record);
+      return;
+    }
+
+    let watcher = this.lingeringWatchers.get(record);
+    if (!watcher) {
+      const onExit = () => {
+        this.finalizeLingeringExit(record);
+      };
+      const onError = (lateErr: Error) => {
+        const sanitizedLateError = redactSensitiveText(lateErr.message, record.redactContext);
+        this.logger.error("lingering ffmpeg process emitted error", {
+          leaseId: record.leaseId,
+          generationId: record.generationId,
+          tunerId: record.tunerId,
+          error: sanitizedLateError,
+        });
+      };
+      watcher = {
+        onExit,
+        onError,
+        retryTimer: null,
+        retryAttempts: 0,
+        retryInFlight: false,
+      };
+      this.lingeringWatchers.set(record, watcher);
+      record.child.once("exit", onExit);
+      record.child.on("error", onError);
+    }
+
+    this.scheduleLingeringRetry(record, watcher);
+  }
+
+  private getLingeringRetryDelayMs(retryAttempts: number): number {
+    const exponent = Math.min(retryAttempts, 4);
+    return Math.min(
+      DEFAULT_LINGERING_RETRY_INTERVAL_MS * 2 ** exponent,
+      DEFAULT_MAX_LINGERING_RETRY_INTERVAL_MS,
+    );
+  }
+
+  private scheduleLingeringRetry(record: ActiveGeneration, watcher: LingeringWatcher): void {
+    if (
+      !this.shuttingDown &&
+      this.stoppingGenerations.has(record) &&
+      watcher.retryTimer === null &&
+      !watcher.retryInFlight
+    ) {
+      const delayMs = this.getLingeringRetryDelayMs(watcher.retryAttempts);
+      watcher.retryTimer = this.clock.setTimeout(() => {
+        void this.runLingeringRetry(record);
+      }, delayMs);
+    }
+  }
+
+  private async runLingeringRetry(record: ActiveGeneration): Promise<void> {
+    const watcher = this.lingeringWatchers.get(record);
+    if (!watcher) {
+      return;
+    }
+    watcher.retryTimer = null;
+    if (this.shuttingDown || !this.stoppingGenerations.has(record)) {
+      return;
+    }
+    if (record.child.exitCode !== null || record.child.signalCode !== null) {
+      this.finalizeLingeringExit(record);
+      return;
+    }
+    if (watcher.retryInFlight) {
+      return;
+    }
+    if (this.inFlightLeases.has(record.leaseId)) {
+      this.scheduleLingeringRetry(record, watcher);
+      return;
+    }
+
+    watcher.retryAttempts += 1;
+    watcher.retryInFlight = true;
+    try {
+      await this.stopChildProcess(record.child);
+      watcher.retryInFlight = false;
+      this.finalizeLingeringExit(record);
+    } catch (retryErr) {
+      watcher.retryInFlight = false;
+      this.retainLingeringStop(record, retryErr);
+    }
+  }
+
+  private cancelLingeringRetryTimer(record: ActiveGeneration): void {
+    const watcher = this.lingeringWatchers.get(record);
+    if (!watcher || watcher.retryTimer === null) {
+      return;
+    }
+    this.clock.clearTimeout(watcher.retryTimer);
+    watcher.retryTimer = null;
+  }
+
+  private clearLingeringWatcher(record: ActiveGeneration): void {
+    const watcher = this.lingeringWatchers.get(record);
+    if (!watcher) {
+      return;
+    }
+    if (watcher.retryTimer !== null) {
+      this.clock.clearTimeout(watcher.retryTimer);
+      watcher.retryTimer = null;
+    }
+    this.lingeringWatchers.delete(record);
+    record.child.off("exit", watcher.onExit);
+    record.child.off("error", watcher.onError);
+  }
+
+  private finalizeLingeringExit(record: ActiveGeneration): void {
+    this.clearLingeringWatcher(record);
+    if (!this.stoppingGenerations.delete(record)) {
+      return;
+    }
+    record.state = "stopped";
+    if (!this.shuttingDown) {
+      this.scheduleDirectoryCleanup(record);
+    } else {
+      this.releaseRetiredGeneration(record);
+      void this.removeDirectorySafe(record.generationDir);
+    }
+    if (this.onConfirmedStop) {
+      try {
+        const result = this.onConfirmedStop({
+          leaseId: record.leaseId,
+          generationId: record.generationId,
+          tunerId: record.tunerId,
+          channel: record.channel,
+        });
+        if (result && typeof (result as Promise<void>).then === "function") {
+          void Promise.resolve(result).catch(() => {
+            this.logger.warn("onConfirmedStop callback rejected", {
+              leaseId: record.leaseId,
+              generationId: record.generationId,
+            });
+          });
+        }
+      } catch {
+        this.logger.warn("onConfirmedStop callback threw an error", {
+          leaseId: record.leaseId,
+          generationId: record.generationId,
+        });
+      }
+    }
   }
 
   private retiredKey(leaseId: string, generationId: string): string {

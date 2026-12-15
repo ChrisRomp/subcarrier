@@ -7,6 +7,7 @@ import {
   FfmpegHlsManager,
   StreamConflictError,
   StreamReadinessError,
+  StreamStopError,
   buildFfmpegHlsArgs,
   type ChildProcessLike,
   type Clock,
@@ -14,6 +15,7 @@ import {
   type SpawnOptionsLike,
   type StreamLogger,
   type TimerHandle,
+  type ConfirmedStreamStopEvent,
   type UnexpectedStreamExitEvent,
 } from "../../src/streaming/index.js";
 
@@ -110,6 +112,7 @@ class FakeChildProcess extends EventEmitter implements ChildProcessLike {
   ignoreSigterm = false;
   ignoreSigkill = false;
   forceKillReturnsFalse = false;
+  forceKillThrows = false;
 
   constructor(pid?: number) {
     super();
@@ -118,6 +121,9 @@ class FakeChildProcess extends EventEmitter implements ChildProcessLike {
 
   kill(signal?: NodeJS.Signals | number): boolean {
     this.signalsReceived.push(signal);
+    if (this.forceKillThrows) {
+      throw new Error("EPERM: kill failed");
+    }
     if (this.forceKillReturnsFalse || this.pid === undefined) {
       return false;
     }
@@ -225,6 +231,8 @@ interface SpawnCall {
 
 function createHarness(overrides?: {
   onUnexpectedExit?: (event: UnexpectedStreamExitEvent) => void | Promise<void>;
+  onConfirmedStop?: (event: ConfirmedStreamStopEvent) => void | Promise<void>;
+  cleanupGraceMs?: number;
 }) {
   const clock = new FakeClock();
   const fs = new MemoryFs();
@@ -251,12 +259,13 @@ function createHarness(overrides?: {
     readinessTimeoutMs: 5_000,
     readinessPollIntervalMs: 100,
     stopGraceMs: 2_000,
-    cleanupGraceMs: 10_000,
+    cleanupGraceMs: overrides?.cleanupGraceMs ?? 10_000,
     maxStderrBytes: 256,
     clock,
     fs,
     logger,
     onUnexpectedExit: overrides?.onUnexpectedExit,
+    onConfirmedStop: overrides?.onConfirmedStop,
     randomHex: () => `abcd000${randCounter++}`,
     spawn: (command, args, options) => {
       const child = new FakeChildProcess(nextPid++);
@@ -487,8 +496,8 @@ describe("FfmpegHlsManager", () => {
     expect(status2.channel).toBe("4.1");
     expect(manager.status("lease-retune")).toEqual(status2);
 
-    // Old generation directory is preserved during the cleanup grace window (100ms elapsed during gen2 readiness).
-    await clock.advanceBy(9_899);
+    // Old generation directory is preserved for the full cleanup grace window starting after gen2 readiness.
+    await clock.advanceBy(9_999);
     expect(fs.removed).not.toContain(gen1.generationDir);
 
     // Once grace elapses, old generation directory is deleted.
@@ -732,7 +741,7 @@ describe("FfmpegHlsManager", () => {
     expect(manager.status("lease-enoent")).toBeNull();
   });
 
-  it("resolves stop immediately when kill returns false and no exit event fires", async () => {
+  it("does not resolve stop when kill returns false on a live child and rejects with StreamStopError after hard timeout", async () => {
     const { clock, fs, spawnCalls, manager } = createHarness();
 
     const startPromise = manager.start({
@@ -748,18 +757,118 @@ describe("FfmpegHlsManager", () => {
 
     call.child.forceKillReturnsFalse = true;
 
+    let settled = false;
+    const stopPromise = manager.stop("lease-kill-false");
+    const rejection = expect(stopPromise).rejects.toThrow(StreamStopError);
+    void stopPromise.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    await flushMicrotasks();
+
+    // Must not resolve immediately when kill("SIGTERM") returns false on a live child.
+    expect(call.child.signalsReceived).toEqual(["SIGTERM"]);
+    expect(settled).toBe(false);
+
+    // After stopGraceMs, SIGKILL is attempted; still must not settle before hard timeout.
+    await clock.advanceBy(2_000);
+    expect(call.child.signalsReceived).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(settled).toBe(false);
+
+    // After hard timeout following SIGKILL, stop rejects with StreamStopError.
+    await clock.advanceBy(1_000);
+    await rejection;
+    expect(settled).toBe(true);
+    expect(manager.status("lease-kill-false")).toBeNull();
+  });
+
+  it("does not resolve stop when kill throws on a live child and rejects with StreamStopError after hard timeout", async () => {
+    const { clock, fs, spawnCalls, manager } = createHarness();
+
+    const startPromise = manager.start({
+      leaseId: "lease-kill-throws",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+    await flushMicrotasks();
+    const call = spawnCalls[0];
+    fs.writeFixtureFiles(call.generationDir);
+    await clock.advanceBy(100);
+    await startPromise;
+
+    call.child.forceKillThrows = true;
+
+    let settled = false;
+    const stopPromise = manager.stop("lease-kill-throws");
+    const rejection = expect(stopPromise).rejects.toThrow(StreamStopError);
+    void stopPromise.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
+    await flushMicrotasks();
+
+    expect(call.child.signalsReceived).toEqual(["SIGTERM"]);
+    expect(settled).toBe(false);
+
+    await clock.advanceBy(2_000);
+    expect(call.child.signalsReceived).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(settled).toBe(false);
+
+    await clock.advanceBy(1_000);
+    await rejection;
+    expect(settled).toBe(true);
+  });
+
+  it("does not resolve stop on a live child error event and resolves only when exit is confirmed", async () => {
+    const { clock, fs, spawnCalls, manager } = createHarness();
+
+    const startPromise = manager.start({
+      leaseId: "lease-stop-error-then-exit",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+    await flushMicrotasks();
+    const call = spawnCalls[0];
+    call.child.ignoreSigterm = true;
+    call.child.ignoreSigkill = true;
+    fs.writeFixtureFiles(call.generationDir);
+    await clock.advanceBy(100);
+    await startPromise;
+
     let resolved = false;
-    const stopPromise = manager.stop("lease-kill-false").then(() => {
+    const stopPromise = manager.stop("lease-stop-error-then-exit").then(() => {
       resolved = true;
     });
     await flushMicrotasks();
 
-    expect(resolved).toBe(true);
+    // Emit an error while child is still live — must not resolve stop or throw uncaught.
+    expect(() => {
+      call.child.emitError(new Error("EPIPE while stopping"));
+    }).not.toThrow();
+    await flushMicrotasks();
+    expect(resolved).toBe(false);
+
+    // Still not resolved after SIGKILL is sent.
+    await clock.advanceBy(2_000);
+    expect(call.child.signalsReceived).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(resolved).toBe(false);
+
+    // Confirmed exit before hard timeout resolves stop.
+    call.child.emitExit(null, "SIGKILL");
     await stopPromise;
-    expect(manager.status("lease-kill-false")).toBeNull();
+    expect(resolved).toBe(true);
+    expect(manager.status("lease-stop-error-then-exit")).toBeNull();
   });
 
-  it("resolves stop after a hard timeout following SIGKILL when child never emits exit", async () => {
+  it("rejects stop with StreamStopError after a hard timeout following SIGKILL when child never emits exit", async () => {
     const { clock, fs, spawnCalls, manager } = createHarness();
 
     const startPromise = manager.start({
@@ -775,24 +884,31 @@ describe("FfmpegHlsManager", () => {
     await clock.advanceBy(100);
     await startPromise;
 
-    let resolved = false;
-    const stopPromise = manager.stop("lease-unkillable").then(() => {
-      resolved = true;
-    });
+    let settled = false;
+    const stopPromise = manager.stop("lease-unkillable");
+    const rejection = expect(stopPromise).rejects.toThrow(StreamStopError);
+    void stopPromise.then(
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    );
     await flushMicrotasks();
 
     expect(call.child.signalsReceived).toEqual(["SIGTERM"]);
-    expect(resolved).toBe(false);
+    expect(settled).toBe(false);
 
     // After stopGraceMs, SIGKILL is sent.
     await clock.advanceBy(2_000);
     expect(call.child.signalsReceived).toEqual(["SIGTERM", "SIGKILL"]);
-    expect(resolved).toBe(false);
+    expect(settled).toBe(false);
 
-    // After hard timeout following SIGKILL, stop resolves even with no exit event.
+    // After hard timeout following SIGKILL, stop rejects with StreamStopError.
     await clock.advanceBy(1_000);
-    await stopPromise;
-    expect(resolved).toBe(true);
+    await rejection;
+    expect(settled).toBe(true);
     expect(manager.status("lease-unkillable")).toBeNull();
   });
 
@@ -1486,8 +1602,8 @@ describe("FfmpegHlsManager", () => {
       state: "stopped",
     });
 
-    // Old generation remains statusable right up to cleanup grace expiry.
-    await clock.advanceBy(9_899);
+    // Old generation remains statusable for the full cleanup grace window after gen2 readiness.
+    await clock.advanceBy(9_999);
     expect(fs.removed).not.toContain(gen1.generationDir);
     expect(manager.status("lease-retune-drain", status1.generationId)).not.toBeNull();
 
@@ -1510,5 +1626,1225 @@ describe("FfmpegHlsManager", () => {
     await manager.shutdown();
     expect(manager.status("lease-retune-drain", status2.generationId)).toBeNull();
     expect(fs.removed).toContain(gen2.generationDir);
+  });
+
+  it("keeps tuner busy and avoids premature cleanup when stop fails to confirm exit, and releases tuner if child exits later", async () => {
+    const { clock, fs, spawnCalls, manager } = createHarness();
+
+    const startPromise = manager.start({
+      leaseId: "lease-stuck-stop",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+    await flushMicrotasks();
+    const call = spawnCalls[0];
+    fs.writeFixtureFiles(call.generationDir);
+    await clock.advanceBy(100);
+    const status1 = await startPromise;
+
+    call.child.forceKillReturnsFalse = true;
+
+    const stopPromise = manager.stop("lease-stuck-stop");
+    const rejection = expect(stopPromise).rejects.toThrow(StreamStopError);
+    await flushMicrotasks();
+
+    // Live child error during failed stop must not prematurely resolve.
+    call.child.emitError(new Error("EPIPE while stuck"));
+    await clock.advanceBy(3_000);
+    await rejection;
+
+    // Retired generation remains in stopping state and directory is NOT cleaned prematurely.
+    expect(manager.status("lease-stuck-stop", status1.generationId)?.state).toBe("stopping");
+    await clock.advanceBy(10_000);
+    expect(fs.removed).not.toContain(call.generationDir);
+
+    // Tuner0 must remain reserved so no new stream overlaps the lingering FFmpeg process.
+    await expect(
+      manager.start({
+        leaseId: "lease-overlap",
+        tunerId: "tuner0",
+        channel: "4.1",
+      }),
+    ).rejects.toThrow(StreamConflictError);
+    expect(spawnCalls).toHaveLength(1);
+
+    // A different tuner (tuner1) is unaffected.
+    const t1Start = manager.start({
+      leaseId: "lease-other-tuner",
+      tunerId: "tuner1",
+      channel: "7.1",
+    });
+    await flushMicrotasks();
+    fs.writeFixtureFiles(spawnCalls[1].generationDir);
+    await clock.advanceBy(100);
+    await t1Start;
+
+    // If the lingering child finally exits later, tuner0 is freed and cleanup runs after grace.
+    call.child.emitExit(null, "SIGKILL");
+    await flushMicrotasks();
+
+    const retryStart = manager.start({
+      leaseId: "lease-after-late-exit",
+      tunerId: "tuner0",
+      channel: "4.1",
+    });
+    await flushMicrotasks();
+    expect(spawnCalls).toHaveLength(3);
+    fs.writeFixtureFiles(spawnCalls[2].generationDir);
+    await clock.advanceBy(100);
+    await retryStart;
+
+    await clock.advanceBy(9_899);
+    expect(fs.removed).not.toContain(call.generationDir);
+    await clock.advanceBy(1);
+    expect(fs.removed).toContain(call.generationDir);
+
+    await manager.shutdown();
+  });
+
+  it("retries a lingering stop and waits for the child exit before freeing the tuner", async () => {
+    const { clock, fs, spawnCalls, manager } = createHarness();
+
+    const startPromise = manager.start({
+      leaseId: "lease-retry-stuck-stop",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+    await flushMicrotasks();
+    const call = spawnCalls[0];
+    fs.writeFixtureFiles(call.generationDir);
+    await clock.advanceBy(100);
+    const status = await startPromise;
+
+    call.child.forceKillReturnsFalse = true;
+    const firstStop = manager.stop("lease-retry-stuck-stop", status.generationId);
+    const firstRejection = expect(firstStop).rejects.toThrow(StreamStopError);
+    await clock.advanceBy(3_000);
+    await firstRejection;
+
+    call.child.forceKillReturnsFalse = false;
+    call.child.ignoreSigkill = true;
+    let retrySettled = false;
+    const retryStop = manager
+      .stop("lease-retry-stuck-stop", status.generationId)
+      .then(() => {
+        retrySettled = true;
+      });
+    await flushMicrotasks();
+
+    expect(retrySettled).toBe(false);
+    expect(call.child.signalsReceived).toEqual(["SIGTERM", "SIGKILL", "SIGKILL"]);
+    await expect(
+      manager.start({
+        leaseId: "lease-still-reserved",
+        tunerId: "tuner0",
+        channel: "4.1",
+      }),
+    ).rejects.toThrow(StreamConflictError);
+
+    call.child.emitExit(null, "SIGKILL");
+    await retryStop;
+    expect(retrySettled).toBe(true);
+
+    const replacement = manager.start({
+      leaseId: "lease-replacement-after-retry",
+      tunerId: "tuner0",
+      channel: "4.1",
+    });
+    await flushMicrotasks();
+    fs.writeFixtureFiles(spawnCalls[1].generationDir);
+    await clock.advanceBy(100);
+    await replacement;
+
+    await manager.shutdown();
+  });
+
+  it("keeps tuner busy, skips replacement spawn, and avoids premature cleanup when retune fails to confirm old child exit", async () => {
+    const { clock, fs, spawnCalls, manager } = createHarness();
+
+    const startPromise = manager.start({
+      leaseId: "lease-stuck-retune",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+    await flushMicrotasks();
+    const gen1 = spawnCalls[0];
+    gen1.child.ignoreSigterm = true;
+    gen1.child.ignoreSigkill = true;
+    fs.writeFixtureFiles(gen1.generationDir);
+    await clock.advanceBy(100);
+    const status1 = await startPromise;
+
+    const retunePromise = manager.retune({
+      leaseId: "lease-stuck-retune",
+      tunerId: "tuner0",
+      channel: "4.1",
+      expectedGenerationId: status1.generationId,
+    });
+    const rejection = expect(retunePromise).rejects.toThrow(StreamStopError);
+    await flushMicrotasks();
+
+    await clock.advanceBy(3_000);
+    await rejection;
+
+    // Replacement must never have been spawned.
+    expect(spawnCalls).toHaveLength(1);
+    // Old directory must not be cleaned prematurely.
+    await clock.advanceBy(10_000);
+    expect(fs.removed).not.toContain(gen1.generationDir);
+    // Tuner0 must still be reserved.
+    await expect(
+      manager.start({
+        leaseId: "lease-after-stuck-retune",
+        tunerId: "tuner0",
+        channel: "9.1",
+      }),
+    ).rejects.toThrow(StreamConflictError);
+  });
+
+  it("keeps tuner busy and avoids premature cleanup without unhandled rejection when active child error stop fails", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const { clock, fs, spawnCalls, logs, manager } = createHarness();
+
+      const startPromise = manager.start({
+        leaseId: "lease-err-stuck",
+        tunerId: "tuner0",
+        channel: "2.1",
+      });
+      await flushMicrotasks();
+      const call = spawnCalls[0];
+      call.child.ignoreSigterm = true;
+      call.child.ignoreSigkill = true;
+      fs.writeFixtureFiles(call.generationDir);
+      await clock.advanceBy(100);
+      await startPromise;
+
+      call.child.emitError(new Error("EPIPE"));
+      await flushMicrotasks();
+
+      // Advance past stopGraceMs + SIGKILL watchdog + cleanupGraceMs.
+      await clock.advanceBy(3_000);
+      await clock.advanceBy(10_000);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      expect(unhandled).toHaveLength(0);
+      expect(fs.removed).not.toContain(call.generationDir);
+      expect(
+        logs.some((entry) => entry.level === "error" && entry.message.includes("exit")),
+      ).toBe(true);
+
+      await expect(
+        manager.start({
+          leaseId: "lease-after-err-stuck",
+          tunerId: "tuner0",
+          channel: "4.1",
+        }),
+      ).rejects.toThrow(StreamConflictError);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("starts old retired generation drain grace only after replacement readiness, even when replacement startup exceeds cleanupGraceMs", async () => {
+    const { clock, fs, spawnCalls, manager } = createHarness({ cleanupGraceMs: 1_000 });
+
+    const startPromise = manager.start({
+      leaseId: "lease-slow-retune",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+    await flushMicrotasks();
+    const gen1 = spawnCalls[0];
+    fs.writeFixtureFiles(gen1.generationDir);
+    await clock.advanceBy(100);
+    const status1 = await startPromise;
+
+    const retunePromise = manager.retune({
+      leaseId: "lease-slow-retune",
+      tunerId: "tuner0",
+      channel: "4.1",
+      expectedGenerationId: status1.generationId,
+    });
+    await flushMicrotasks();
+    expect(spawnCalls).toHaveLength(2);
+    const gen2 = spawnCalls[1];
+
+    // Advance 2_500ms (> cleanupGraceMs of 1_000ms) while gen2 is still starting.
+    await clock.advanceBy(2_500);
+    expect(fs.removed).not.toContain(gen1.generationDir);
+    expect(manager.status("lease-slow-retune", status1.generationId)).toMatchObject({
+      generationId: status1.generationId,
+      state: "stopped",
+    });
+
+    // Now bring gen2 to readiness.
+    fs.writeFixtureFiles(gen2.generationDir);
+    await clock.advanceBy(100);
+    const status2 = await retunePromise;
+    expect(status2.channel).toBe("4.1");
+
+    // Full cleanupGraceMs (1_000ms) must run starting from gen2 readiness.
+    await clock.advanceBy(999);
+    expect(fs.removed).not.toContain(gen1.generationDir);
+    expect(manager.status("lease-slow-retune", status1.generationId)).not.toBeNull();
+
+    await clock.advanceBy(1);
+    expect(fs.removed).toContain(gen1.generationDir);
+    expect(manager.status("lease-slow-retune", status1.generationId)).toBeNull();
+
+    await manager.shutdown();
+  });
+
+  it("schedules old retired generation cleanup immediately before propagating replacement failure, not at stop time", async () => {
+    const { clock, fs, spawnCalls, manager } = createHarness({ cleanupGraceMs: 1_000 });
+
+    const startPromise = manager.start({
+      leaseId: "lease-slow-fail-retune",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+    await flushMicrotasks();
+    const gen1 = spawnCalls[0];
+    fs.writeFixtureFiles(gen1.generationDir);
+    await clock.advanceBy(100);
+    const status1 = await startPromise;
+
+    const retunePromise = manager.retune({
+      leaseId: "lease-slow-fail-retune",
+      tunerId: "tuner0",
+      channel: "4.1",
+      expectedGenerationId: status1.generationId,
+    });
+    const rejection = expect(retunePromise).rejects.toThrow(StreamReadinessError);
+    await flushMicrotasks();
+    const gen2 = spawnCalls[1];
+
+    // Wait longer than cleanupGraceMs before replacement fails.
+    await clock.advanceBy(2_000);
+    expect(fs.removed).not.toContain(gen1.generationDir);
+    expect(manager.status("lease-slow-fail-retune", status1.generationId)).not.toBeNull();
+
+    // Now replacement fails.
+    gen2.child.emitExit(1);
+    await rejection;
+
+    expect(fs.removed).toContain(gen2.generationDir);
+    expect(fs.removed).not.toContain(gen1.generationDir);
+
+    // Full cleanupGraceMs (1_000ms) starts at failure time.
+    await clock.advanceBy(999);
+    expect(fs.removed).not.toContain(gen1.generationDir);
+
+    await clock.advanceBy(1);
+    expect(fs.removed).toContain(gen1.generationDir);
+    expect(manager.status("lease-slow-fail-retune", status1.generationId)).toBeNull();
+
+    await manager.shutdown();
+  });
+
+  it("retains lingering stop cleanup when shutdown rejects after hard timeout and removes generation dirs on late exit", async () => {
+    const { clock, fs, spawnCalls, manager } = createHarness();
+
+    // 1. Active generation on tuner0 that ignores SIGTERM and SIGKILL.
+    const activeStart = manager.start({
+      leaseId: "lease-sd-active",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+    await flushMicrotasks();
+    const activeCall = spawnCalls[0];
+    fs.writeFixtureFiles(activeCall.generationDir);
+    await clock.advanceBy(100);
+    await activeStart;
+    activeCall.child.ignoreSigterm = true;
+    activeCall.child.ignoreSigkill = true;
+
+    // 2. Already-stopping generation on tuner2 (via active child error) that ignores SIGTERM and SIGKILL.
+    const stoppingStart = manager.start({
+      leaseId: "lease-sd-stopping",
+      tunerId: "tuner2",
+      channel: "7.1",
+    });
+    await flushMicrotasks();
+    const stoppingCall = spawnCalls[1];
+    fs.writeFixtureFiles(stoppingCall.generationDir);
+    await clock.advanceBy(100);
+    await stoppingStart;
+    stoppingCall.child.ignoreSigterm = true;
+    stoppingCall.child.ignoreSigkill = true;
+    stoppingCall.child.emitError(new Error("EPIPE before shutdown"));
+    await flushMicrotasks();
+
+    // 3. Starting generation on tuner1 that ignores SIGTERM and SIGKILL.
+    const startingPromise = manager.start({
+      leaseId: "lease-sd-starting",
+      tunerId: "tuner1",
+      channel: "5.1",
+    });
+    const startingRejection = expect(startingPromise).rejects.toThrow();
+    await flushMicrotasks();
+    const startingCall = spawnCalls[2];
+    startingCall.child.ignoreSigterm = true;
+    startingCall.child.ignoreSigkill = true;
+
+    // Shutdown must reject after hard timeout (stopGraceMs + SIGKILL watchdog).
+    const shutdownPromise = manager.shutdown();
+    const shutdownRejection = expect(shutdownPromise).rejects.toThrow(StreamStopError);
+
+    await clock.advanceBy(3_000);
+    await shutdownRejection;
+    await startingRejection;
+
+    // Generation directories must NOT be removed while children are still alive.
+    expect(fs.removed).not.toContain(activeCall.generationDir);
+    expect(fs.removed).not.toContain(startingCall.generationDir);
+    expect(fs.removed).not.toContain(stoppingCall.generationDir);
+
+    // Once each child exits later, its generation directory is cleaned up.
+    activeCall.child.emitExit(null, "SIGKILL");
+    startingCall.child.emitExit(null, "SIGKILL");
+    stoppingCall.child.emitExit(null, "SIGKILL");
+    await flushMicrotasks();
+
+    expect(fs.removed).toContain(activeCall.generationDir);
+    expect(fs.removed).toContain(startingCall.generationDir);
+    expect(fs.removed).toContain(stoppingCall.generationDir);
+  });
+
+  it("keeps tuner reserved and generation dir until late exit when readiness rollback cannot confirm stop, preserving the original readiness error", async () => {
+    const { clock, fs, spawnCalls, logs, manager } = createHarness();
+
+    const startPromise = manager.start({
+      leaseId: "lease-rollback-stuck",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+    const rejection = expect(startPromise).rejects.toThrow(StreamReadinessError);
+    await flushMicrotasks();
+
+    const call = spawnCalls[0];
+    call.child.ignoreSigterm = true;
+    call.child.ignoreSigkill = true;
+
+    // Trigger readiness timeout (5_000ms) followed by rollback stop hard timeout (2_000ms + 1_000ms).
+    await clock.advanceBy(5_000);
+    await clock.advanceBy(3_000);
+    await rejection;
+
+    // Stop failure must be logged, directory kept, and tuner0 kept reserved.
+    expect(
+      logs.some(
+        (entry) =>
+          entry.level === "error" &&
+          entry.message.includes("failed to confirm ffmpeg process exit"),
+      ),
+    ).toBe(true);
+
+    await clock.advanceBy(10_000);
+    expect(fs.removed).not.toContain(call.generationDir);
+
+    await expect(
+      manager.start({
+        leaseId: "lease-overlap-rollback",
+        tunerId: "tuner0",
+        channel: "4.1",
+      }),
+    ).rejects.toThrow(StreamConflictError);
+    expect(spawnCalls).toHaveLength(1);
+
+    // Late exit releases tuner0 and schedules directory cleanup.
+    call.child.emitExit(null, "SIGKILL");
+    await flushMicrotasks();
+
+    const replacement = manager.start({
+      leaseId: "lease-after-rollback-exit",
+      tunerId: "tuner0",
+      channel: "4.1",
+    });
+    await flushMicrotasks();
+    expect(spawnCalls).toHaveLength(2);
+    fs.writeFixtureFiles(spawnCalls[1].generationDir);
+    await clock.advanceBy(100);
+    await replacement;
+
+    await clock.advanceBy(9_899);
+    expect(fs.removed).not.toContain(call.generationDir);
+    await clock.advanceBy(1);
+    expect(fs.removed).toContain(call.generationDir);
+
+    await manager.shutdown();
+  });
+
+  it("omits raw child error and kill error text from StreamStopError and uses a generic process signaling failed marker", async () => {
+    const { clock, fs, spawnCalls, logs, manager } = createHarness();
+
+    // Case 1: child emits an error event containing a synthetic secret and private URL during stop.
+    const start1 = manager.start({
+      leaseId: "lease-stop-secret-event",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+    await flushMicrotasks();
+    const call1 = spawnCalls[0];
+    call1.child.ignoreSigterm = true;
+    call1.child.ignoreSigkill = true;
+    fs.writeFixtureFiles(call1.generationDir);
+    await clock.advanceBy(100);
+    await start1;
+
+    const stop1 = manager.stop("lease-stop-secret-event");
+    let caught1: unknown;
+    const settled1 = stop1.catch((err) => {
+      caught1 = err;
+    });
+    await flushMicrotasks();
+
+    call1.child.emitError(
+      new Error("EPIPE secret-token-987654 http://192.168.77.42:5004/tuner0/v2.1"),
+    );
+    await clock.advanceBy(3_000);
+    await settled1;
+
+    expect(caught1).toBeInstanceOf(StreamStopError);
+    const stopErr1 = caught1 as StreamStopError;
+    expect(stopErr1.message).toContain("process signaling failed");
+    expect(stopErr1.message).not.toContain("secret-token-987654");
+    expect(stopErr1.message).not.toContain("192.168.77.42");
+    expect(stopErr1.message).not.toContain("EPIPE");
+
+    // Case 2: child.kill() throws an error containing a synthetic secret during stop.
+    const start2 = manager.start({
+      leaseId: "lease-stop-secret-kill",
+      tunerId: "tuner1",
+      channel: "5.1",
+    });
+    await flushMicrotasks();
+    const call2 = spawnCalls[1];
+    fs.writeFixtureFiles(call2.generationDir);
+    await clock.advanceBy(100);
+    await start2;
+
+    call2.child.kill = () => {
+      throw new Error("EPERM kill-secret-554433");
+    };
+
+    const stop2 = manager.stop("lease-stop-secret-kill");
+    let caught2: unknown;
+    const settled2 = stop2.catch((err) => {
+      caught2 = err;
+    });
+    await flushMicrotasks();
+    await clock.advanceBy(3_000);
+    await settled2;
+
+    expect(caught2).toBeInstanceOf(StreamStopError);
+    const stopErr2 = caught2 as StreamStopError;
+    expect(stopErr2.message).toContain("process signaling failed");
+    expect(stopErr2.message).not.toContain("kill-secret-554433");
+    expect(stopErr2.message).not.toContain("EPERM");
+
+    // Neither secret nor private tuner host may appear in manager logs.
+    const serializedLogs = JSON.stringify(logs);
+    expect(serializedLogs).not.toContain("secret-token-987654");
+    expect(serializedLogs).not.toContain("kill-secret-554433");
+    expect(serializedLogs).not.toContain("192.168.77.42");
+  });
+
+  it("registers only one late-exit listener across repeated failed stop and shutdown attempts for a lingering generation", async () => {
+    const { clock, fs, spawnCalls, manager } = createHarness();
+
+    const startPromise = manager.start({
+      leaseId: "lease-idempotent-lingering",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+    await flushMicrotasks();
+    const call = spawnCalls[0];
+    fs.writeFixtureFiles(call.generationDir);
+    await clock.advanceBy(100);
+    const status = await startPromise;
+
+    const baselineExitListeners = call.child.listenerCount("exit");
+    call.child.ignoreSigterm = true;
+    call.child.ignoreSigkill = true;
+
+    // 1st failed stop registers one late-exit listener.
+    const stop1 = manager.stop("lease-idempotent-lingering", status.generationId);
+    const rej1 = expect(stop1).rejects.toThrow(StreamStopError);
+    await clock.advanceBy(3_000);
+    await rej1;
+    expect(call.child.listenerCount("exit")).toBe(baselineExitListeners + 1);
+
+    // 2nd and 3rd failed stops must NOT accumulate additional late-exit listeners.
+    const stop2 = manager.stop("lease-idempotent-lingering", status.generationId);
+    const rej2 = expect(stop2).rejects.toThrow(StreamStopError);
+    await clock.advanceBy(3_000);
+    await rej2;
+    expect(call.child.listenerCount("exit")).toBe(baselineExitListeners + 1);
+
+    const stop3 = manager.stop("lease-idempotent-lingering", status.generationId);
+    const rej3 = expect(stop3).rejects.toThrow(StreamStopError);
+    await clock.advanceBy(3_000);
+    await rej3;
+    expect(call.child.listenerCount("exit")).toBe(baselineExitListeners + 1);
+
+    // Failed shutdown on the same lingering generation also must not add another listener.
+    const shutdownPromise = manager.shutdown();
+    const shutdownRej = expect(shutdownPromise).rejects.toThrow(StreamStopError);
+    await clock.advanceBy(3_000);
+    await shutdownRej;
+    expect(call.child.listenerCount("exit")).toBe(baselineExitListeners + 1);
+
+    // Late exit fires cleanup and leaves zero exit listeners.
+    call.child.emitExit(null, "SIGKILL");
+    await flushMicrotasks();
+    expect(call.child.listenerCount("exit")).toBe(0);
+    expect(fs.removed).toContain(call.generationDir);
+  });
+
+  it("keeps a single redacting error listener on a lingering child after stop timeout until exit", async () => {
+    const { clock, fs, spawnCalls, logs, manager } = createHarness();
+
+    // Readiness rollback leaves no active unexpected-exit listener on the child.
+    const startPromise = manager.start({
+      leaseId: "lease-late-error",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+    const rejection = expect(startPromise).rejects.toThrow(StreamReadinessError);
+    await flushMicrotasks();
+
+    const call = spawnCalls[0];
+    call.child.ignoreSigterm = true;
+    call.child.ignoreSigkill = true;
+
+    await clock.advanceBy(5_000);
+    await clock.advanceBy(3_000);
+    await rejection;
+
+    expect(call.child.listenerCount("exit")).toBe(1);
+    expect(call.child.listenerCount("error")).toBe(1);
+
+    // Repeated late errors after stop timeout must not throw uncaught or leak private URLs.
+    expect(() => {
+      call.child.emitError(
+        new Error("EPIPE late-1 on http://192.168.77.42:5004/tuner0/v2.1"),
+      );
+      call.child.emitError(
+        new Error("EIO late-2 on http://192.168.77.42:5004/tuner0/v2.1"),
+      );
+    }).not.toThrow();
+
+    expect(call.child.listenerCount("error")).toBe(1);
+    const serializedLogs = JSON.stringify(logs);
+    expect(serializedLogs).not.toContain("192.168.77.42");
+    expect(serializedLogs).toContain("<REDACTED_STREAM_URL>");
+
+    // Once the lingering child finally exits, both exit and error listeners are removed.
+    call.child.emitExit(null, "SIGKILL");
+    await flushMicrotasks();
+    expect(call.child.listenerCount("exit")).toBe(0);
+    expect(call.child.listenerCount("error")).toBe(0);
+
+    await clock.advanceBy(10_000);
+    expect(fs.removed).toContain(call.generationDir);
+  });
+
+  it("keeps only one lingering exit and one lingering error watcher across repeated failed stops and shutdown", async () => {
+    const { clock, fs, spawnCalls, manager } = createHarness();
+
+    const startPromise = manager.start({
+      leaseId: "lease-one-watcher",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+    await flushMicrotasks();
+    const call = spawnCalls[0];
+    fs.writeFixtureFiles(call.generationDir);
+    await clock.advanceBy(100);
+    const status = await startPromise;
+
+    const baselineExit = call.child.listenerCount("exit");
+    const baselineError = call.child.listenerCount("error");
+    call.child.ignoreSigterm = true;
+    call.child.ignoreSigkill = true;
+
+    const stop1 = manager.stop("lease-one-watcher", status.generationId);
+    const rej1 = expect(stop1).rejects.toThrow(StreamStopError);
+    await clock.advanceBy(3_000);
+    await rej1;
+    expect(call.child.listenerCount("exit")).toBe(baselineExit + 1);
+    expect(call.child.listenerCount("error")).toBe(baselineError + 1);
+
+    const stop2 = manager.stop("lease-one-watcher", status.generationId);
+    const rej2 = expect(stop2).rejects.toThrow(StreamStopError);
+    await clock.advanceBy(3_000);
+    await rej2;
+    expect(call.child.listenerCount("exit")).toBe(baselineExit + 1);
+    expect(call.child.listenerCount("error")).toBe(baselineError + 1);
+
+    const shutdownPromise = manager.shutdown();
+    const shutdownRej = expect(shutdownPromise).rejects.toThrow(StreamStopError);
+    await clock.advanceBy(3_000);
+    await shutdownRej;
+    expect(call.child.listenerCount("exit")).toBe(baselineExit + 1);
+    expect(call.child.listenerCount("error")).toBe(baselineError + 1);
+
+    call.child.emitExit(null, "SIGKILL");
+    await flushMicrotasks();
+    expect(call.child.listenerCount("exit")).toBe(0);
+    expect(call.child.listenerCount("error")).toBe(0);
+    expect(fs.removed).toContain(call.generationDir);
+  });
+
+  it("skips SIGTERM grace and retries SIGKILL directly with bounded watchdog on an already SIGKILL-escalated child", async () => {
+    const { clock, fs, spawnCalls, manager } = createHarness();
+
+    const startPromise = manager.start({
+      leaseId: "lease-escalated-retry",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+    await flushMicrotasks();
+    const call = spawnCalls[0];
+    fs.writeFixtureFiles(call.generationDir);
+    await clock.advanceBy(100);
+    const status = await startPromise;
+
+    call.child.ignoreSigterm = true;
+    call.child.ignoreSigkill = true;
+
+    // 1st stop runs full SIGTERM grace (2_000ms) + SIGKILL watchdog (1_000ms).
+    const stop1 = manager.stop("lease-escalated-retry", status.generationId);
+    const rej1 = expect(stop1).rejects.toThrow(StreamStopError);
+    await clock.advanceBy(3_000);
+    await rej1;
+    expect(call.child.signalsReceived).toEqual(["SIGTERM", "SIGKILL"]);
+
+    // 2nd stop must skip SIGTERM and immediately retry SIGKILL with bounded 1_000ms watchdog.
+    let stop2Settled = false;
+    const stop2 = manager.stop("lease-escalated-retry", status.generationId);
+    const rej2 = expect(stop2).rejects.toThrow(StreamStopError);
+    void stop2.then(
+      () => {
+        stop2Settled = true;
+      },
+      () => {
+        stop2Settled = true;
+      },
+    );
+    await flushMicrotasks();
+
+    expect(call.child.signalsReceived).toEqual(["SIGTERM", "SIGKILL", "SIGKILL"]);
+    await clock.advanceBy(999);
+    expect(stop2Settled).toBe(false);
+    await clock.advanceBy(1);
+    await rej2;
+    expect(stop2Settled).toBe(true);
+
+    // 3rd stop when SIGKILL now succeeds resolves immediately without waiting stopGraceMs.
+    call.child.ignoreSigkill = false;
+    await manager.stop("lease-escalated-retry", status.generationId);
+    expect(call.child.signalsReceived).toEqual(["SIGTERM", "SIGKILL", "SIGKILL", "SIGKILL"]);
+
+    await clock.advanceBy(10_000);
+    expect(fs.removed).toContain(call.generationDir);
+  });
+
+  it("arms a manager-owned background retry after failed readiness rollback that frees the tuner and cleans the directory when the child becomes killable", async () => {
+    const { clock, fs, spawnCalls, manager } = createHarness();
+
+    const startPromise = manager.start({
+      leaseId: "lease-bg-retry-rollback",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+    const rejection = expect(startPromise).rejects.toThrow(StreamReadinessError);
+    await flushMicrotasks();
+
+    const call = spawnCalls[0];
+    call.child.ignoreSigterm = true;
+    call.child.ignoreSigkill = true;
+
+    // Readiness timeout (5_000ms) + rollback stop timeout (2_000ms + 1_000ms).
+    await clock.advanceBy(5_000);
+    await clock.advanceBy(3_000);
+    await rejection;
+
+    expect(call.child.signalsReceived).toEqual(["SIGTERM", "SIGKILL"]);
+    await expect(
+      manager.start({
+        leaseId: "lease-still-blocked",
+        tunerId: "tuner0",
+        channel: "4.1",
+      }),
+    ).rejects.toThrow(StreamConflictError);
+
+    // Child becomes killable; no caller invokes stop(), manager-owned background retry handles it.
+    call.child.ignoreSigkill = false;
+    await clock.advanceBy(5_000);
+
+    expect(call.child.signalsReceived).toEqual(["SIGTERM", "SIGKILL", "SIGKILL"]);
+    expect(call.child.listenerCount("exit")).toBe(0);
+    expect(call.child.listenerCount("error")).toBe(0);
+
+    // Tuner0 is now free without any broker/caller stop() retry.
+    const nextStart = manager.start({
+      leaseId: "lease-after-bg-retry",
+      tunerId: "tuner0",
+      channel: "4.1",
+    });
+    await flushMicrotasks();
+    expect(spawnCalls).toHaveLength(2);
+    fs.writeFixtureFiles(spawnCalls[1].generationDir);
+    await clock.advanceBy(100);
+    await nextStart;
+
+    // Directory is cleaned up after cleanupGraceMs.
+    await clock.advanceBy(9_900);
+    expect(fs.removed).toContain(call.generationDir);
+
+    await manager.shutdown();
+  });
+
+  it("continues manager-owned background retries with capped exponential backoff on an unkillable child while keeping a single timer and tuner reserved until late exit or shutdown", async () => {
+    const { clock, fs, spawnCalls, manager } = createHarness();
+
+    const startPromise = manager.start({
+      leaseId: "lease-bg-retry-backoff",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+    const rejection = expect(startPromise).rejects.toThrow(StreamReadinessError);
+    await flushMicrotasks();
+
+    const call = spawnCalls[0];
+    call.child.ignoreSigterm = true;
+    call.child.ignoreSigkill = true;
+
+    await clock.advanceBy(5_000);
+    await clock.advanceBy(3_000);
+    await rejection;
+
+    expect(call.child.signalsReceived).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(clock.pendingCount()).toBe(1);
+
+    // Verify capped exponential backoff schedule: 5s, 10s, 20s, 40s, 60s, 60s.
+    const expectedDelays = [5_000, 10_000, 20_000, 40_000, 60_000, 60_000];
+    let expectedSignalCount = 2;
+    for (const delayMs of expectedDelays) {
+      await clock.advanceBy(delayMs - 1);
+      expect(call.child.signalsReceived).toHaveLength(expectedSignalCount);
+      await clock.advanceBy(1);
+      expectedSignalCount += 1;
+      expect(call.child.signalsReceived).toHaveLength(expectedSignalCount);
+      // Let the 1_000ms SIGKILL watchdog reject and arm the next single retry timer.
+      await clock.advanceBy(1_000);
+      expect(clock.pendingCount()).toBe(1);
+    }
+
+    // Tuner0 remains reserved and directory is preserved until actual exit.
+    expect(fs.removed).not.toContain(call.generationDir);
+    await expect(
+      manager.start({
+        leaseId: "lease-backoff-still-reserved",
+        tunerId: "tuner0",
+        channel: "4.1",
+      }),
+    ).rejects.toThrow(StreamConflictError);
+
+    // Late exit clears the retry timer, releases tuner0, and cleans up directory after grace.
+    call.child.emitExit(null, "SIGKILL");
+    await flushMicrotasks();
+    expect(call.child.listenerCount("exit")).toBe(0);
+    expect(call.child.listenerCount("error")).toBe(0);
+    expect(manager.getOccupiedTuners()).toEqual([]);
+
+    await clock.advanceBy(10_000);
+    expect(fs.removed).toContain(call.generationDir);
+    expect(clock.pendingCount()).toBe(0);
+  });
+
+  it("continues capped-backoff retries past five failed attempts and frees tuner and schedules cleanup once the child becomes killable", async () => {
+    const { clock, fs, spawnCalls, manager } = createHarness();
+
+    const startPromise = manager.start({
+      leaseId: "lease-bg-retry-late-killable",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+    const rejection = expect(startPromise).rejects.toThrow(StreamReadinessError);
+    await flushMicrotasks();
+
+    const call = spawnCalls[0];
+    call.child.ignoreSigterm = true;
+    call.child.ignoreSigkill = true;
+
+    // Readiness timeout (5_000ms) + rollback stop timeout (2_000ms + 1_000ms).
+    await clock.advanceBy(5_000);
+    await clock.advanceBy(3_000);
+    await rejection;
+    expect(call.child.signalsReceived).toEqual(["SIGTERM", "SIGKILL"]);
+
+    // Exhaust 5 failed background retries (5s, 10s, 20s, 40s, 60s) + 1_000ms watchdog each.
+    for (const delayMs of [5_000, 10_000, 20_000, 40_000, 60_000]) {
+      await clock.advanceBy(delayMs);
+      await clock.advanceBy(1_000);
+    }
+    expect(call.child.signalsReceived).toHaveLength(7);
+    expect(clock.pendingCount()).toBe(1);
+    expect(manager.getOccupiedTuners()).toEqual(["tuner0"]);
+
+    // Retry #6 still fires at the 60_000ms cap while child remains unkillable.
+    await clock.advanceBy(59_999);
+    expect(call.child.signalsReceived).toHaveLength(7);
+    await clock.advanceBy(1);
+    expect(call.child.signalsReceived).toHaveLength(8);
+    await clock.advanceBy(1_000);
+    expect(clock.pendingCount()).toBe(1);
+
+    // Child now becomes killable before retry #7 (still capped at 60_000ms).
+    call.child.ignoreSigkill = false;
+    await clock.advanceBy(59_999);
+    expect(call.child.signalsReceived).toHaveLength(8);
+    expect(manager.getOccupiedTuners()).toEqual(["tuner0"]);
+
+    await clock.advanceBy(1);
+    expect(call.child.signalsReceived).toHaveLength(9);
+    expect(call.child.listenerCount("exit")).toBe(0);
+    expect(call.child.listenerCount("error")).toBe(0);
+    expect(manager.getOccupiedTuners()).toEqual([]);
+
+    // Tuner0 is now free for a new stream.
+    const nextStart = manager.start({
+      leaseId: "lease-after-late-killable",
+      tunerId: "tuner0",
+      channel: "4.1",
+    });
+    await flushMicrotasks();
+    expect(spawnCalls).toHaveLength(2);
+    fs.writeFixtureFiles(spawnCalls[1].generationDir);
+    await clock.advanceBy(100);
+    await nextStart;
+
+    // Directory cleanup was scheduled upon exit (10_000ms grace; 100ms elapsed during nextStart).
+    await clock.advanceBy(9_899);
+    expect(fs.removed).not.toContain(call.generationDir);
+    await clock.advanceBy(1);
+    expect(fs.removed).toContain(call.generationDir);
+
+    await manager.shutdown();
+    expect(clock.pendingCount()).toBe(0);
+  });
+
+  it("exposes occupied tuner IDs across starting, active, and lingering stopping generations until confirmed exit", async () => {
+    const { clock, fs, spawnCalls, manager } = createHarness();
+
+    expect(manager.getOccupiedTuners()).toEqual([]);
+
+    // Starting generation on tuner0 that will fail readiness and linger in stopping.
+    const start0 = manager.start({
+      leaseId: "lease-occ-0",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+    const rej0 = expect(start0).rejects.toThrow(StreamReadinessError);
+    await flushMicrotasks();
+    const call0 = spawnCalls[0];
+    call0.child.ignoreSigterm = true;
+    call0.child.ignoreSigkill = true;
+
+    expect(manager.getOccupiedTuners()).toEqual(["tuner0"]);
+
+    await clock.advanceBy(5_000);
+    await clock.advanceBy(3_000);
+    await rej0;
+
+    // Manager-only lingering stopping reservation still reports tuner0 as occupied.
+    expect(manager.getOccupiedTuners()).toEqual(["tuner0"]);
+
+    // Active generation on tuner1 is also reported.
+    const start1 = manager.start({
+      leaseId: "lease-occ-1",
+      tunerId: "tuner1",
+      channel: "4.1",
+    });
+    await flushMicrotasks();
+    fs.writeFixtureFiles(spawnCalls[1].generationDir);
+    await clock.advanceBy(100);
+    await start1;
+
+    expect(new Set(manager.getOccupiedTuners())).toEqual(new Set(["tuner0", "tuner1"]));
+
+    // Late exit of lingering tuner0 removes only tuner0.
+    call0.child.emitExit(null, "SIGKILL");
+    await flushMicrotasks();
+    expect(manager.getOccupiedTuners()).toEqual(["tuner1"]);
+
+    await manager.shutdown();
+    expect(manager.getOccupiedTuners()).toEqual([]);
+  });
+
+  it("reschedules a lingering background retry when the same leaseId has an in-flight start on another tuner, without consuming retry attempts", async () => {
+    const { clock, fs, spawnCalls, manager } = createHarness();
+
+    // 1. Start lease A on tuner0 and trigger a lingering stop failure.
+    const firstStart = manager.start({
+      leaseId: "lease-reschedule",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+    await flushMicrotasks();
+    const call0 = spawnCalls[0];
+    call0.child.ignoreSigterm = true;
+    call0.child.ignoreSigkill = true;
+    fs.writeFixtureFiles(call0.generationDir);
+    await clock.advanceBy(100);
+    const status0 = await firstStart;
+
+    const firstStop = manager.stop("lease-reschedule", status0.generationId);
+    const firstStopRej = expect(firstStop).rejects.toThrow(StreamStopError);
+    await clock.advanceBy(3_000);
+    await firstStopRej;
+
+    expect(call0.child.signalsReceived).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(manager.getOccupiedTuners()).toEqual(["tuner0"]);
+
+    // 2. Advance 4_000ms (1_000ms before the 5_000ms background retry fires), then start
+    // a second stream using the same leaseId on tuner1 with readiness delayed.
+    await clock.advanceBy(4_000);
+    const secondStart = manager.start({
+      leaseId: "lease-reschedule",
+      tunerId: "tuner1",
+      channel: "4.1",
+    });
+    await flushMicrotasks();
+    expect(spawnCalls).toHaveLength(2);
+    const call1 = spawnCalls[1];
+
+    // 3. Fire the background retry at t+5_000ms while secondStart holds inFlightLeases.
+    await clock.advanceBy(1_000);
+    expect(call0.child.signalsReceived).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(manager.getOccupiedTuners()).toEqual(expect.arrayContaining(["tuner0", "tuner1"]));
+
+    // 4. Make old child killable and let secondStart settle.
+    call0.child.ignoreSigkill = false;
+    fs.writeFixtureFiles(call1.generationDir);
+    await clock.advanceBy(100);
+    const status1 = await secondStart;
+    expect(status1.tunerId).toBe("tuner1");
+    expect(clock.pendingCount()).toBe(1);
+
+    // 5. After the rescheduled retry interval elapses (4_900ms remaining), retry fires,
+    // kills old child, frees tuner0, and schedules old generation dir cleanup.
+    await clock.advanceBy(4_900);
+    expect(call0.child.signalsReceived).toEqual(["SIGTERM", "SIGKILL", "SIGKILL"]);
+    expect(call0.child.listenerCount("exit")).toBe(0);
+    expect(call0.child.listenerCount("error")).toBe(0);
+    expect(manager.getOccupiedTuners()).toEqual(["tuner1"]);
+
+    // Old directory is removed after cleanupGraceMs (10_000ms).
+    await clock.advanceBy(9_999);
+    expect(fs.removed).not.toContain(call0.generationDir);
+    await clock.advanceBy(1);
+    expect(fs.removed).toContain(call0.generationDir);
+
+    // Tuner0 is free for a new stream while lease-reschedule continues running on tuner1.
+    const thirdStart = manager.start({
+      leaseId: "lease-after-rescheduled-retry",
+      tunerId: "tuner0",
+      channel: "7.1",
+    });
+    await flushMicrotasks();
+    expect(spawnCalls).toHaveLength(3);
+    fs.writeFixtureFiles(spawnCalls[2].generationDir);
+    await clock.advanceBy(100);
+    await thirdStart;
+
+    await manager.shutdown();
+  });
+
+  it("does not advance lingering retry backoff attempts when deferred by an in-flight lease operation and stops retrying on shutdown", async () => {
+    const { clock, fs, spawnCalls, manager } = createHarness();
+
+    const firstStart = manager.start({
+      leaseId: "lease-reschedule-bounds",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+    await flushMicrotasks();
+    const call0 = spawnCalls[0];
+    call0.child.ignoreSigterm = true;
+    call0.child.ignoreSigkill = true;
+    fs.writeFixtureFiles(call0.generationDir);
+    await clock.advanceBy(100);
+    const status0 = await firstStart;
+
+    const firstStop = manager.stop("lease-reschedule-bounds", status0.generationId);
+    const firstStopRej = expect(firstStop).rejects.toThrow(StreamStopError);
+    await clock.advanceBy(3_000);
+    await firstStopRej;
+    expect(call0.child.signalsReceived).toEqual(["SIGTERM", "SIGKILL"]);
+
+    // Defer the first background retry while a new start for the same lease is in-flight on tuner1.
+    await clock.advanceBy(4_000);
+    const secondStart = manager.start({
+      leaseId: "lease-reschedule-bounds",
+      tunerId: "tuner1",
+      channel: "4.1",
+    });
+    await flushMicrotasks();
+    await clock.advanceBy(1_000);
+    expect(call0.child.signalsReceived).toEqual(["SIGTERM", "SIGKILL"]);
+
+    // Settle secondStart while keeping call0 unkillable.
+    fs.writeFixtureFiles(spawnCalls[1].generationDir);
+    await clock.advanceBy(100);
+    await secondStart;
+    expect(clock.pendingCount()).toBe(1);
+
+    // Because deferring did not consume attempt 0, the rescheduled retry still fires at 5_000ms
+    // (4_900ms remaining after the 100ms readiness advance), followed by 10_000ms and 20_000ms.
+    await clock.advanceBy(4_899);
+    expect(call0.child.signalsReceived).toHaveLength(2);
+    await clock.advanceBy(1);
+    expect(call0.child.signalsReceived).toHaveLength(3);
+    await clock.advanceBy(1_000);
+    expect(clock.pendingCount()).toBe(1);
+
+    await clock.advanceBy(9_999);
+    expect(call0.child.signalsReceived).toHaveLength(3);
+    await clock.advanceBy(1);
+    expect(call0.child.signalsReceived).toHaveLength(4);
+    await clock.advanceBy(1_000);
+    expect(clock.pendingCount()).toBe(1);
+
+    expect(manager.getOccupiedTuners()).toEqual(expect.arrayContaining(["tuner0", "tuner1"]));
+
+    // Shutdown cancels the lingering retry timer and does not re-arm it if shutdown stop fails.
+    const shutdownPromise = manager.shutdown();
+    const shutdownRej = expect(shutdownPromise).rejects.toThrow(StreamStopError);
+    await clock.advanceBy(1_000);
+    await shutdownRej;
+    expect(clock.pendingCount()).toBe(0);
+
+    const signalsAfterShutdown = call0.child.signalsReceived.length;
+    await clock.advanceBy(120_000);
+    expect(call0.child.signalsReceived).toHaveLength(signalsAfterShutdown);
+    expect(clock.pendingCount()).toBe(0);
+
+    call0.child.emitExit(null, "SIGKILL");
+    await flushMicrotasks();
+  });
+
+  it("invokes onConfirmedStop once when a lingering stop confirms late exit and not on normal stop", async () => {
+    const confirmedEvents: ConfirmedStreamStopEvent[] = [];
+    const { clock, fs, spawnCalls, manager } = createHarness({
+      onConfirmedStop: (event) => {
+        confirmedEvents.push(event);
+      },
+    });
+
+    // Normal stop should NOT invoke onConfirmedStop.
+    const normalStart = manager.start({
+      leaseId: "lease-normal-stop",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+    await flushMicrotasks();
+    fs.writeFixtureFiles(spawnCalls[0].generationDir);
+    await clock.advanceBy(100);
+    const normalStatus = await normalStart;
+
+    await manager.stop("lease-normal-stop", normalStatus.generationId);
+    await flushMicrotasks();
+    expect(confirmedEvents).toEqual([]);
+
+    // Lingering stop that later confirms exit MUST invoke onConfirmedStop exactly once.
+    const lingeringStart = manager.start({
+      leaseId: "lease-lingering-confirm",
+      tunerId: "tuner0",
+      channel: "4.1",
+    });
+    await flushMicrotasks();
+    const call1 = spawnCalls[1];
+    call1.child.ignoreSigterm = true;
+    call1.child.ignoreSigkill = true;
+    fs.writeFixtureFiles(call1.generationDir);
+    await clock.advanceBy(100);
+    const lingeringStatus = await lingeringStart;
+
+    const failedStop = manager.stop("lease-lingering-confirm", lingeringStatus.generationId);
+    const failedStopRej = expect(failedStop).rejects.toThrow(StreamStopError);
+    await clock.advanceBy(3_000);
+    await failedStopRej;
+    expect(confirmedEvents).toEqual([]);
+    expect(manager.getOccupiedTuners()).toEqual(["tuner0"]);
+
+    // Late exit confirms stop -> callback invoked once with expected payload.
+    call1.child.emitExit(null, "SIGKILL");
+    await flushMicrotasks();
+    expect(confirmedEvents).toEqual([
+      {
+        leaseId: "lease-lingering-confirm",
+        generationId: lingeringStatus.generationId,
+        tunerId: "tuner0",
+        channel: "4.1",
+      },
+    ]);
+    expect(manager.getOccupiedTuners()).toEqual([]);
+
+    // Duplicate exit emission must not invoke onConfirmedStop a second time.
+    call1.child.emitExit(null, "SIGKILL");
+    await flushMicrotasks();
+    expect(confirmedEvents).toHaveLength(1);
+
+    await manager.shutdown();
+  });
+
+  it("catches rejections from onConfirmedStop without disrupting lingering exit cleanup", async () => {
+    const { clock, fs, spawnCalls, logs, manager } = createHarness({
+      onConfirmedStop: async () => {
+        throw new Error("callback exploded");
+      },
+    });
+
+    const startPromise = manager.start({
+      leaseId: "lease-callback-reject",
+      tunerId: "tuner0",
+      channel: "7.1",
+    });
+    await flushMicrotasks();
+    const call0 = spawnCalls[0];
+    call0.child.ignoreSigterm = true;
+    call0.child.ignoreSigkill = true;
+    fs.writeFixtureFiles(call0.generationDir);
+    await clock.advanceBy(100);
+    const status = await startPromise;
+
+    const failedStop = manager.stop("lease-callback-reject", status.generationId);
+    const failedStopRej = expect(failedStop).rejects.toThrow(StreamStopError);
+    await clock.advanceBy(3_000);
+    await failedStopRej;
+
+    call0.child.emitExit(null, "SIGKILL");
+    await flushMicrotasks();
+
+    expect(manager.getOccupiedTuners()).toEqual([]);
+    expect(manager.status("lease-callback-reject", status.generationId)?.state).toBe("stopped");
+    expect(
+      logs.some((entry) => entry.level === "warn" && entry.message.includes("onConfirmedStop")),
+    ).toBe(true);
+
+    // Cleanup timer still runs normally.
+    await clock.advanceBy(10_000);
+    expect(fs.removed).toContain(call0.generationDir);
+
+    await manager.shutdown();
   });
 });

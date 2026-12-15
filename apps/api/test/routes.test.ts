@@ -91,6 +91,7 @@ function createFakeRuntime(overrides?: {
   driver?: StreamDriver;
   tunerIds?: string[];
   streamStatuses?: Map<string, StreamStatus>;
+  getOccupiedTuners?: () => string[];
 }): {
   runtime: AppRuntime;
   broker: TunerBroker;
@@ -213,6 +214,9 @@ function createFakeRuntime(overrides?: {
       }
       return [...streamStatuses.values()];
     }) as StreamManagerLike["status"],
+    ...(overrides?.getOccupiedTuners !== undefined
+      ? { getOccupiedTuners: overrides.getOccupiedTuners }
+      : {}),
     shutdown: async () => {
       streamStatuses.clear();
     },
@@ -497,6 +501,57 @@ describe("GET /api/channels and GET /api/tuners", () => {
     expect(serialized).not.toContain("controllerViewerId");
     expect(serialized).not.toContain("secret-token");
     expect(serialized).not.toContain("TargetIP");
+  });
+
+  it("reports manager-occupied tuners with no broker lease and idle HDHR hardware as external", async () => {
+    const { runtime } = createFakeRuntime({
+      tunerIds: ["tuner0"],
+      hdhrStatuses: [
+        {
+          resource: "tuner0",
+          busy: false,
+          channelNumber: null,
+          channelName: null,
+          signalStrengthPercent: 85,
+          signalQualityPercent: 95,
+          symbolQualityPercent: 100,
+        },
+      ],
+      getOccupiedTuners: () => ["tuner0"],
+    });
+
+    app = createApp({ runtime });
+    const response = await app.inject({ method: "GET", url: "/api/tuners" });
+    expect(response.statusCode).toBe(200);
+    const body = response.json();
+
+    expect(body.summary).toEqual({
+      total: 1,
+      idle: 0,
+      leased: 0,
+      grace: 0,
+      external: 1,
+    });
+    expect(body.tuners).toEqual([
+      {
+        tunerId: "tuner0",
+        state: "external",
+        channelId: null,
+        channelName: null,
+        viewerCount: 0,
+        quality: null,
+        signalStrengthPercent: 85,
+        signalQualityPercent: 95,
+        symbolQualityPercent: 100,
+      },
+    ]);
+
+    const serialized = JSON.stringify(body);
+    expect(serialized).not.toContain("leaseId");
+    expect(serialized).not.toContain("generation");
+    expect(serialized).not.toContain("viewerIds");
+    expect(serialized).not.toContain("controllerViewerId");
+    expect(serialized).not.toContain("secret-token");
   });
 
   it("maps tuner status upstream errors to 503", async () => {

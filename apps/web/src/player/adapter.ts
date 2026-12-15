@@ -8,6 +8,8 @@ import {
 
 export interface VideoElementLike {
   src: string;
+  currentTime: number;
+  readonly seeking?: boolean;
   readonly error?: { code?: number; message?: string } | null;
   canPlayType(type: string): string;
   play(): Promise<void>;
@@ -53,6 +55,11 @@ export interface HlsAdapterDeps {
   createHls: () => HlsInstanceLike;
   manifestParsedEvent: string;
   errorEvent: string;
+  fragmentBufferedEvent?: string;
+  bufferResetEvent?: string;
+  playbackProgressEvent?: string;
+  seekingEvent?: string;
+  seekedEvent?: string;
   networkErrorType?: string;
   mediaErrorType?: string;
   maxNetworkRecoveryAttempts?: number;
@@ -70,6 +77,9 @@ function getErrorName(err: unknown): string {
 }
 
 export function createHlsPlayerAdapter(deps: HlsAdapterDeps): PlayerAdapter {
+  const playbackProgressEvent = deps.playbackProgressEvent ?? "timeupdate";
+  const seekingEvent = deps.seekingEvent ?? "seeking";
+  const seekedEvent = deps.seekedEvent ?? "seeked";
   const networkErrorType = deps.networkErrorType ?? "networkError";
   const mediaErrorType = deps.mediaErrorType ?? "mediaError";
   const maxNetworkRecoveryAttempts =
@@ -85,6 +95,9 @@ export function createHlsPlayerAdapter(deps: HlsAdapterDeps): PlayerAdapter {
   let mode: "hlsjs" | "native" | null = null;
   let loadGen = 0;
   let nativeErrorListener: ((...args: unknown[]) => void) | null = null;
+  let playbackProgressListener: ((...args: unknown[]) => void) | null = null;
+  let seekingListener: ((...args: unknown[]) => void) | null = null;
+  let seekedListener: ((...args: unknown[]) => void) | null = null;
 
   function applyHlsLevel(instance: HlsInstanceLike, quality: QualityOption) {
     const index = findHlsLevelIndex(instance.levels, quality);
@@ -148,7 +161,23 @@ export function createHlsPlayerAdapter(deps: HlsAdapterDeps): PlayerAdapter {
     videoEl.addEventListener?.("error", onNativeError);
   }
 
+  function detachPlaybackProgressListener() {
+    if (videoEl && playbackProgressListener) {
+      videoEl.removeEventListener?.(playbackProgressEvent, playbackProgressListener);
+    }
+    if (videoEl && seekingListener) {
+      videoEl.removeEventListener?.(seekingEvent, seekingListener);
+    }
+    if (videoEl && seekedListener) {
+      videoEl.removeEventListener?.(seekedEvent, seekedListener);
+    }
+    playbackProgressListener = null;
+    seekingListener = null;
+    seekedListener = null;
+  }
+
   function teardownHls() {
+    detachPlaybackProgressListener();
     if (hls) {
       hls.destroy();
       hls = null;
@@ -157,6 +186,7 @@ export function createHlsPlayerAdapter(deps: HlsAdapterDeps): PlayerAdapter {
 
   return {
     attach(video, cbs) {
+      detachPlaybackProgressListener();
       detachNativeErrorListener();
       videoEl = video;
       callbacks = cbs;
@@ -178,14 +208,98 @@ export function createHlsPlayerAdapter(deps: HlsAdapterDeps): PlayerAdapter {
         hls = instance;
         let networkRecoveryAttempts = 0;
         let mediaRecoveryAttempts = 0;
+        let lastObservedPlaybackTime = Number.isFinite(videoEl.currentTime)
+          ? videoEl.currentTime
+          : 0;
+        let isSeeking = Boolean(videoEl.seeking);
+        let awaitingRebaseTimeupdate = false;
+
+        const rebasePlaybackObservation = () => {
+          const currentTime = videoEl?.currentTime;
+          if (typeof currentTime === "number" && Number.isFinite(currentTime)) {
+            lastObservedPlaybackTime = currentTime;
+          }
+          awaitingRebaseTimeupdate = true;
+        };
+
+        const onSeeking = () => {
+          if (gen !== loadGen || hls !== instance) {
+            return;
+          }
+          isSeeking = true;
+          rebasePlaybackObservation();
+        };
+
+        const onSeeked = () => {
+          if (gen !== loadGen || hls !== instance) {
+            return;
+          }
+          isSeeking = false;
+          rebasePlaybackObservation();
+        };
+
+        const onPlaybackProgress = () => {
+          if (gen !== loadGen || hls !== instance) {
+            return;
+          }
+          const currentTime = videoEl?.currentTime;
+          if (typeof currentTime !== "number" || !Number.isFinite(currentTime)) {
+            return;
+          }
+          if (videoEl?.seeking ?? isSeeking) {
+            lastObservedPlaybackTime = currentTime;
+            awaitingRebaseTimeupdate = true;
+            return;
+          }
+          if (awaitingRebaseTimeupdate) {
+            if (currentTime > lastObservedPlaybackTime) {
+              lastObservedPlaybackTime = currentTime;
+              awaitingRebaseTimeupdate = false;
+            } else if (currentTime < lastObservedPlaybackTime) {
+              lastObservedPlaybackTime = currentTime;
+            }
+            return;
+          }
+          if (currentTime > lastObservedPlaybackTime) {
+            lastObservedPlaybackTime = currentTime;
+            mediaRecoveryAttempts = 0;
+          } else if (currentTime < lastObservedPlaybackTime) {
+            lastObservedPlaybackTime = currentTime;
+          }
+        };
+        playbackProgressListener = onPlaybackProgress;
+        seekingListener = onSeeking;
+        seekedListener = onSeeked;
+        videoEl.addEventListener?.(playbackProgressEvent, onPlaybackProgress);
+        videoEl.addEventListener?.(seekingEvent, onSeeking);
+        videoEl.addEventListener?.(seekedEvent, onSeeked);
 
         instance.on(deps.manifestParsedEvent, () => {
           if (gen !== loadGen || hls !== instance) {
             return;
           }
+          networkRecoveryAttempts = 0;
           applyHlsLevel(instance, currentQuality);
           void tryPlay(gen);
         });
+
+        if (deps.fragmentBufferedEvent) {
+          instance.on(deps.fragmentBufferedEvent, () => {
+            if (gen !== loadGen || hls !== instance) {
+              return;
+            }
+            networkRecoveryAttempts = 0;
+          });
+        }
+
+        if (deps.bufferResetEvent) {
+          instance.on(deps.bufferResetEvent, () => {
+            if (gen !== loadGen || hls !== instance) {
+              return;
+            }
+            rebasePlaybackObservation();
+          });
+        }
 
         instance.on(deps.errorEvent, (_event: unknown, data: unknown) => {
           if (gen !== loadGen || hls !== instance) {
@@ -202,7 +316,11 @@ export function createHlsPlayerAdapter(deps: HlsAdapterDeps): PlayerAdapter {
             networkRecoveryAttempts < maxNetworkRecoveryAttempts
           ) {
             networkRecoveryAttempts += 1;
-            instance.startLoad();
+            if (instance.levels.length === 0) {
+              instance.loadSource(masterUrl);
+            } else {
+              instance.startLoad();
+            }
             return;
           }
           if (
@@ -302,6 +420,8 @@ export function createDefaultPlayerAdapter(): PlayerAdapter {
       }) as unknown as HlsInstanceLike,
     manifestParsedEvent: Hls.Events.MANIFEST_PARSED,
     errorEvent: Hls.Events.ERROR,
+    fragmentBufferedEvent: Hls.Events.FRAG_BUFFERED,
+    bufferResetEvent: Hls.Events.BUFFER_RESET,
     networkErrorType: Hls.ErrorTypes.NETWORK_ERROR,
     mediaErrorType: Hls.ErrorTypes.MEDIA_ERROR,
   });

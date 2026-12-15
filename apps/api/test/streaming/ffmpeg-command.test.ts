@@ -267,5 +267,600 @@ describe("ffmpeg-command", () => {
       expect(sanitized).toContain("<REDACTED_STREAM_URL>");
       expect(sanitized).toContain("<REDACTED_TUNER_HOST>");
     });
+
+    it("redacts complete alternate same-host http(s) URLs including paths and query strings before replacing standalone hostnames", () => {
+      const raw = [
+        "redirected to https://192.168.50.10:5004/auto/v4.1?transcode=heavy&secret=xyz",
+        "and http://192.168.50.10:5004/tuner0/v2.1?transcode=mobile&extra=leak",
+        "from host 192.168.50.10",
+      ].join(" ");
+      const sanitized = redactSensitiveText(raw, {
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1?transcode=mobile",
+        tunerHost: "192.168.50.10",
+      });
+
+      expect(sanitized).toBe(
+        "redirected to <REDACTED_URL> and <REDACTED_STREAM_URL> from host <REDACTED_TUNER_HOST>",
+      );
+      expect(sanitized).not.toContain("192.168.50.10");
+      expect(sanitized).not.toContain("/auto/v4.1");
+      expect(sanitized).not.toContain("secret=xyz");
+      expect(sanitized).not.toContain("extra=leak");
+    });
+
+    it("redacts complete IPv6 same-host URLs before standalone bracketed or bare IPv6 hosts", () => {
+      const raw =
+        "failed http://[fd00::10]:5004/tuner1/v7?token=abc on [fd00::10] (fd00::10)";
+      const sanitized = redactSensitiveText(raw, {
+        streamUrl: "http://[fd00::10]:5004/tuner0/v2.1",
+        tunerHost: "fd00::10",
+      });
+
+      expect(sanitized).toBe(
+        "failed <REDACTED_URL> on <REDACTED_TUNER_HOST> (<REDACTED_TUNER_HOST>)",
+      );
+      expect(sanitized).not.toContain("fd00::10");
+      expect(sanitized).not.toContain("token=abc");
+    });
+
+    it("redacts tcp:// URLs including alternate hosts, paths, and query strings", () => {
+      const raw =
+        "connection failed to tcp://alternate.example:5004/path?secret=x from 192.168.50.10";
+      const sanitized = redactSensitiveText(raw, {
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        tunerHost: "192.168.50.10",
+      });
+
+      expect(sanitized).toBe(
+        "connection failed to <REDACTED_URL> from <REDACTED_TUNER_HOST>",
+      );
+      expect(sanitized).not.toContain("tcp://");
+      expect(sanitized).not.toContain("alternate.example");
+      expect(sanitized).not.toContain("/path");
+      expect(sanitized).not.toContain("secret=x");
+      expect(sanitized).not.toContain("192.168.50.10");
+    });
+
+    it("does not truncate URL redaction at apostrophes in paths or query strings", () => {
+      const raw = [
+        "failed http://192.168.50.10:5004/tuner0/o'clock?token=a'b&secret=leak1",
+        "and tcp://alternate.example:5004/path'part?secret=x'y",
+      ].join(" ");
+      const sanitized = redactSensitiveText(raw, {
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        tunerHost: "192.168.50.10",
+      });
+
+      expect(sanitized).toBe("failed <REDACTED_URL> and <REDACTED_URL>");
+      expect(sanitized).not.toContain("clock");
+      expect(sanitized).not.toContain("secret=leak1");
+      expect(sanitized).not.toContain("part");
+      expect(sanitized).not.toContain("secret=x");
+    });
+
+    it("redacts alternate DNS and HTTP host diagnostic fields including ports and quotes", () => {
+      const raw = [
+        "Failed to resolve hostname alternate.example:5004",
+        "Failed to resolve hostname internal-alt: Name or service not known",
+        "Host: alternate.example",
+        "Host: [fd00::20]:5004",
+        "host name 'alternate.example'",
+        'hostname "alternate.example:5004"',
+        "hostname: redirect.local",
+        "hostname=redirect2.local",
+      ].join("\n");
+
+      const sanitized = redactSensitiveText(raw, {
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        tunerHost: "192.168.50.10",
+      });
+
+      expect(sanitized).toBe(
+        [
+          "Failed to resolve hostname <REDACTED_HOST>",
+          "Failed to resolve hostname <REDACTED_HOST>: Name or service not known",
+          "Host: <REDACTED_HOST>",
+          "Host: <REDACTED_HOST>",
+          "host name '<REDACTED_HOST>'",
+          'hostname "<REDACTED_HOST>"',
+          "hostname: <REDACTED_HOST>",
+          "hostname=<REDACTED_HOST>",
+        ].join("\n"),
+      );
+      expect(sanitized).not.toContain("alternate.example");
+      expect(sanitized).not.toContain("internal-alt");
+      expect(sanitized).not.toContain("fd00::20");
+      expect(sanitized).not.toContain("redirect.local");
+      expect(sanitized).not.toContain("redirect2.local");
+    });
+
+    it("redacts case-insensitive line-start Host headers and unquoted single-label hostname fields", () => {
+      const raw = [
+        "host: alternate-box",
+        "HOST: alternate-box",
+        "HoSt: alternate-box",
+        "  host: alternate-box",
+        "hostname alternate-box",
+        "host name alternate-box",
+        "HOST NAME alternate-box",
+      ].join("\n");
+
+      const sanitized = redactSensitiveText(raw, {
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        tunerHost: "192.168.50.10",
+      });
+
+      expect(sanitized).toBe(
+        [
+          "host: <REDACTED_HOST>",
+          "HOST: <REDACTED_HOST>",
+          "HoSt: <REDACTED_HOST>",
+          "  host: <REDACTED_HOST>",
+          "hostname <REDACTED_HOST>",
+          "host name <REDACTED_HOST>",
+          "HOST NAME <REDACTED_HOST>",
+        ].join("\n"),
+      );
+      expect(sanitized).not.toContain("alternate-box");
+    });
+
+    it("redacts line-start single-label hostname fields ending at EOF with trailing spaces or tabs", () => {
+      const context = {
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        tunerHost: "192.168.50.10",
+      };
+
+      expect(redactSensitiveText("hostname alternate-box   ", context)).toBe(
+        "hostname <REDACTED_HOST>   ",
+      );
+      expect(redactSensitiveText("host name alternate-box\t ", context)).toBe(
+        "host name <REDACTED_HOST>\t ",
+      );
+      expect(redactSensitiveText("  host\tname\talternate-box \t", context)).toBe(
+        "  host\tname\t<REDACTED_HOST> \t",
+      );
+    });
+
+    it("redacts line-start hostname and host name values followed by a colon separator while preserving inline prose", () => {
+      const raw = [
+        "hostname alternate-box: diagnostic text",
+        "host name alternate-box: diagnostic",
+        "  host\tname  alternate-box: diagnostic text",
+        "The hostname lookup: timed out",
+        "Error in host name lookup: bad format",
+      ].join("\n");
+
+      const sanitized = redactSensitiveText(raw, {
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        tunerHost: "192.168.50.10",
+      });
+
+      expect(sanitized).toBe(
+        [
+          "hostname <REDACTED_HOST>: diagnostic text",
+          "host name <REDACTED_HOST>: diagnostic",
+          "  host\tname  <REDACTED_HOST>: diagnostic text",
+          "The hostname lookup: timed out",
+          "Error in host name lookup: bad format",
+        ].join("\n"),
+      );
+      expect(sanitized).not.toContain("alternate-box");
+    });
+
+    it("redacts line-start hostname and host name values with horizontal whitespace before colon while preserving inline prose", () => {
+      const raw = [
+        "hostname alternate-box   : diagnostic text",
+        "host name alternate-box\t: diagnostic",
+        "  host\tname  alternate-box \t : diagnostic text",
+        "The hostname lookup   : timed out",
+        "Error in host name lookup\t: bad format",
+      ].join("\n");
+
+      const sanitized = redactSensitiveText(raw, {
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        tunerHost: "192.168.50.10",
+      });
+
+      expect(sanitized).toBe(
+        [
+          "hostname <REDACTED_HOST>   : diagnostic text",
+          "host name <REDACTED_HOST>\t: diagnostic",
+          "  host\tname  <REDACTED_HOST> \t : diagnostic text",
+          "The hostname lookup   : timed out",
+          "Error in host name lookup\t: bad format",
+        ].join("\n"),
+      );
+      expect(sanitized).not.toContain("alternate-box");
+    });
+
+    it("redacts line-start bare Host labels with horizontal whitespace before colon across cases while preserving inline prose", () => {
+      const raw = [
+        "Host   : private",
+        "host   : private",
+        "HoSt\t: private",
+        "  HOST \t : private-box",
+        "Error on host   : connection refused",
+        "Error on Host\t: alternate.example",
+      ].join("\n");
+
+      const sanitized = redactSensitiveText(raw, {
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        tunerHost: "192.168.50.10",
+      });
+
+      expect(sanitized).toBe(
+        [
+          "Host   : <REDACTED_HOST>",
+          "host   : <REDACTED_HOST>",
+          "HoSt\t: <REDACTED_HOST>",
+          "  HOST \t : <REDACTED_HOST>",
+          "Error on host   : connection refused",
+          "Error on Host\t: <REDACTED_HOST>",
+        ].join("\n"),
+      );
+      expect(sanitized).not.toContain("private");
+      expect(sanitized).not.toContain("alternate.example");
+    });
+
+    it("redacts inline single-label hostname and host name fields after field-style prefixes while preserving prose", () => {
+      const raw = [
+        "ffmpeg: hostname alternate-box",
+        "proxy: hostname alternate-box",
+        "proxy: host name alternate-box",
+        "peer=hostname alternate-box",
+        "peer = host name alternate-box",
+        "ffmpeg: hostname alternate-box: connection refused",
+        "proxy: host name alternate-box   : diagnostic text",
+        "[hostname alternate-box]",
+        "[hostname alternate-box]: diagnostic text",
+        "[http @ 0x1234] hostname alternate-box",
+        "proxy: hostname 'alternate-box' failed",
+        "server hostname status",
+        "The hostname is invalid",
+        "hostname resolution failed",
+        "proxy: hostname resolution failed",
+        "proxy: server hostname status",
+        "proxy: The hostname is invalid",
+        "err: host: connection refused",
+      ].join("\n");
+
+      const sanitized = redactSensitiveText(raw, {
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        tunerHost: "192.168.50.10",
+      });
+
+      expect(sanitized).toBe(
+        [
+          "ffmpeg: hostname <REDACTED_HOST>",
+          "proxy: hostname <REDACTED_HOST>",
+          "proxy: host name <REDACTED_HOST>",
+          "peer=hostname <REDACTED_HOST>",
+          "peer = host name <REDACTED_HOST>",
+          "ffmpeg: hostname <REDACTED_HOST>: connection refused",
+          "proxy: host name <REDACTED_HOST>   : diagnostic text",
+          "[hostname <REDACTED_HOST>]",
+          "[hostname <REDACTED_HOST>]: diagnostic text",
+          "[http @ 0x1234] hostname <REDACTED_HOST>",
+          "proxy: hostname '<REDACTED_HOST>' failed",
+          "server hostname status",
+          "The hostname is invalid",
+          "hostname <REDACTED_HOST> failed",
+          "proxy: hostname <REDACTED_HOST> failed",
+          "proxy: server hostname status",
+          "proxy: The hostname is invalid",
+          "err: host: connection refused",
+        ].join("\n"),
+      );
+      expect(sanitized).not.toContain("alternate-box");
+    });
+
+    it("redacts inline bare Host: fields after explicit field prefixes while preserving prose", () => {
+      const raw = [
+        "proxy: Host: private-box",
+        "proxy: host: private-box",
+        "[http] Host: alternate-box",
+        "peer=Host: private-box",
+        "proxy: Host   : private-box",
+        "err: host: connection refused",
+        "Error on host: connection refused",
+      ].join("\n");
+
+      const sanitized = redactSensitiveText(raw, {
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        tunerHost: "192.168.50.10",
+      });
+
+      expect(sanitized).toBe(
+        [
+          "proxy: Host: <REDACTED_HOST>",
+          "proxy: host: <REDACTED_HOST>",
+          "[http] Host: <REDACTED_HOST>",
+          "peer=Host: <REDACTED_HOST>",
+          "proxy: Host   : <REDACTED_HOST>",
+          "err: host: connection refused",
+          "Error on host: connection refused",
+        ].join("\n"),
+      );
+      expect(sanitized).not.toContain("private-box");
+      expect(sanitized).not.toContain("alternate-box");
+    });
+
+    it("redacts allowlisted-looking values on bare Host: after explicit field prefixes at line end or before colon while preserving inline prose", () => {
+      const raw = [
+        "proxy: Host: status",
+        "proxy: host: connection   ",
+        "[http] Host: timeout",
+        "peer=Host: lookup: failed",
+        "proxy: Host: status: connection refused",
+        "proxy: Host: status   : diagnostic text",
+        "[Host: status]",
+        "[Host: status]: diagnostic",
+        "[Host: status] failed",
+        "[Host: alternate-box] failed",
+        "err: host: connection refused",
+        "proxy: host: lookup failed",
+        "Error on host: status",
+      ].join("\n");
+
+      const sanitized = redactSensitiveText(raw, {
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        tunerHost: "192.168.50.10",
+      });
+
+      expect(sanitized).toBe(
+        [
+          "proxy: Host: <REDACTED_HOST>",
+          "proxy: host: <REDACTED_HOST>   ",
+          "[http] Host: <REDACTED_HOST>",
+          "peer=Host: <REDACTED_HOST>: failed",
+          "proxy: Host: <REDACTED_HOST>: connection refused",
+          "proxy: Host: <REDACTED_HOST>   : diagnostic text",
+          "[Host: <REDACTED_HOST>]",
+          "[Host: <REDACTED_HOST>]: diagnostic",
+          "[Host: <REDACTED_HOST>] failed",
+          "[Host: <REDACTED_HOST>] failed",
+          "err: host: connection refused",
+          "proxy: host: lookup failed",
+          "Error on host: status",
+        ].join("\n"),
+      );
+      expect(sanitized).not.toContain("alternate-box");
+    });
+
+    it("treats trailing closing bracket as a field terminator in committed bare-Host continuation", () => {
+      const context = {
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        tunerHost: "192.168.50.10",
+      };
+
+      const bracketed = redactSensitiveText("status] failed", context, {
+        atLineStart: false,
+        afterFieldPrefix: true,
+        committedLabelState: {
+          kind: "expect_bare_host_value",
+          atLineStart: false,
+          afterFieldPrefix: true,
+        },
+      });
+      expect(bracketed).toBe("<REDACTED_HOST>] failed");
+
+      const prose = redactSensitiveText("connection refused", context, {
+        atLineStart: false,
+        afterFieldPrefix: true,
+        committedLabelState: {
+          kind: "expect_bare_host_value",
+          atLineStart: false,
+          afterFieldPrefix: true,
+        },
+      });
+      expect(prose).toBe("connection refused");
+    });
+
+    it("redacts bracketed bare Host: fields with horizontal whitespace before closing bracket while preserving prose", () => {
+      const context = {
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        tunerHost: "192.168.50.10",
+      };
+
+      const raw = [
+        "[Host: status ] failed",
+        "[Host: status\t] failed",
+        "[Host: alternate-box\t] failed",
+        "[http] Host: status ] failed",
+        "err: host: connection refused",
+        "Error on host: status ] failed",
+      ].join("\n");
+
+      const sanitized = redactSensitiveText(raw, context);
+
+      expect(sanitized).toBe(
+        [
+          "[Host: <REDACTED_HOST> ] failed",
+          "[Host: <REDACTED_HOST>\t] failed",
+          "[Host: <REDACTED_HOST>\t] failed",
+          "[http] Host: <REDACTED_HOST> ] failed",
+          "err: host: connection refused",
+          "Error on host: status ] failed",
+        ].join("\n"),
+      );
+      expect(sanitized).not.toContain("alternate-box");
+
+      const continuationSpaces = redactSensitiveText("status ] failed", context, {
+        atLineStart: false,
+        afterFieldPrefix: true,
+        committedLabelState: {
+          kind: "expect_bare_host_value",
+          atLineStart: false,
+          afterFieldPrefix: true,
+        },
+      });
+      expect(continuationSpaces).toBe("<REDACTED_HOST> ] failed");
+
+      const continuationTab = redactSensitiveText("status \t] failed", context, {
+        atLineStart: false,
+        afterFieldPrefix: true,
+        committedLabelState: {
+          kind: "expect_bare_host_value",
+          atLineStart: false,
+          afterFieldPrefix: true,
+        },
+      });
+      expect(continuationTab).toBe("<REDACTED_HOST> \t] failed");
+    });
+
+    it("redacts resolver and Host fields containing oversized horizontal whitespace", () => {
+      const hugeSpaces = " ".repeat(512);
+      const hugeTabs = "\t".repeat(512);
+      const raw = [
+        `Failed to resolve${hugeSpaces}${hugeTabs}hostname private-box`,
+        `Failed to resolve${hugeSpaces}host${hugeTabs}name${hugeSpaces}private-box`,
+        `proxy: Host${hugeSpaces}:${hugeTabs}status`,
+        `err: host${hugeSpaces}:${hugeTabs}connection refused`,
+      ].join("\n");
+
+      const sanitized = redactSensitiveText(raw, {
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        tunerHost: "192.168.50.10",
+      });
+
+      expect(sanitized).toBe(
+        [
+          `Failed to resolve${hugeSpaces}${hugeTabs}hostname <REDACTED_HOST>`,
+          `Failed to resolve${hugeSpaces}host${hugeTabs}name${hugeSpaces}<REDACTED_HOST>`,
+          `proxy: Host${hugeSpaces}:${hugeTabs}<REDACTED_HOST>`,
+          `err: host${hugeSpaces}:${hugeTabs}connection refused`,
+        ].join("\n"),
+      );
+      expect(sanitized).not.toContain("private-box");
+    });
+
+    it("redacts inline single-label hostname values followed by trailing text after explicit field prefixes while preserving prose", () => {
+      const raw = [
+        "proxy: hostname private-box failed",
+        "proxy: host name private-box timed out",
+        "[http] hostname alternate-box failed",
+        "peer=hostname private-box unreachable",
+        "hostname resolution failed",
+        "server hostname status",
+        "proxy: hostname resolution failed",
+        "proxy: hostname lookup failed",
+      ].join("\n");
+
+      const sanitized = redactSensitiveText(raw, {
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        tunerHost: "192.168.50.10",
+      });
+
+      expect(sanitized).toBe(
+        [
+          "proxy: hostname <REDACTED_HOST> failed",
+          "proxy: host name <REDACTED_HOST> timed out",
+          "[http] hostname <REDACTED_HOST> failed",
+          "peer=hostname <REDACTED_HOST> unreachable",
+          "hostname <REDACTED_HOST> failed",
+          "server hostname status",
+          "proxy: hostname <REDACTED_HOST> failed",
+          "proxy: hostname <REDACTED_HOST> failed",
+        ].join("\n"),
+      );
+      expect(sanitized).not.toContain("private-box");
+      expect(sanitized).not.toContain("alternate-box");
+    });
+
+    it("unconditionally redacts line-start and field-prefixed single-label hostname fields even when values are prose-like words while preserving normal prose", () => {
+      const raw = [
+        "hostname alternate-box failed",
+        "host name alternate-box timed out",
+        "  host\tname  private-box unreachable",
+        "HOST NAME alternate-box connection refused",
+        "hostname resolution failed",
+        "hostname status failed",
+        "hostname status unavailable",
+        "host name lookup failed",
+        "proxy: hostname status failed",
+        "proxy: host name timeout failed",
+        "server hostname status",
+        "The hostname is invalid",
+      ].join("\n");
+
+      const sanitized = redactSensitiveText(raw, {
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        tunerHost: "192.168.50.10",
+      });
+
+      expect(sanitized).toBe(
+        [
+          "hostname <REDACTED_HOST> failed",
+          "host name <REDACTED_HOST> timed out",
+          "  host\tname  <REDACTED_HOST> unreachable",
+          "HOST NAME <REDACTED_HOST> connection refused",
+          "hostname <REDACTED_HOST> failed",
+          "hostname <REDACTED_HOST> failed",
+          "hostname <REDACTED_HOST> unavailable",
+          "host name <REDACTED_HOST> failed",
+          "proxy: hostname <REDACTED_HOST> failed",
+          "proxy: host name <REDACTED_HOST> failed",
+          "server hostname status",
+          "The hostname is invalid",
+        ].join("\n"),
+      );
+      expect(sanitized).not.toContain("alternate-box");
+      expect(sanitized).not.toContain("private-box");
+      expect(sanitized).not.toContain("resolution");
+      expect(sanitized).not.toContain("lookup");
+      expect(sanitized).not.toContain("timeout");
+    });
+
+    it("redacts ambiguous single-label hostname status/resolution fields directly without leaking private or allowlisted field values", () => {
+      const context = {
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        tunerHost: "192.168.50.10",
+      };
+
+      const statusSanitized = redactSensitiveText("hostname status failed", context);
+      expect(statusSanitized).toBe("hostname <REDACTED_HOST> failed");
+      expect(statusSanitized).not.toContain("status");
+
+      const resolutionSanitized = redactSensitiveText("hostname resolution failed", context);
+      expect(resolutionSanitized).toBe("hostname <REDACTED_HOST> failed");
+      expect(resolutionSanitized).not.toContain("resolution");
+
+      const hostNameSanitized = redactSensitiveText("host name status failed", context);
+      expect(hostNameSanitized).toBe("host name <REDACTED_HOST> failed");
+      expect(hostNameSanitized).not.toContain("status");
+
+      const prefixedSanitized = redactSensitiveText("proxy: hostname resolution failed", context);
+      expect(prefixedSanitized).toBe("proxy: hostname <REDACTED_HOST> failed");
+      expect(prefixedSanitized).not.toContain("resolution");
+    });
+
+    it("does not over-redact normal prose containing host or hostname words", () => {
+      const raw = [
+        "The host is ready",
+        "The hostname is invalid",
+        "hostname resolution failed",
+        "server hostname status",
+        "Error on host: connection refused",
+        "Invalid tunerBaseUrl: missing hostname.",
+        "from host 192.168.50.10",
+      ].join("\n");
+
+      const sanitized = redactSensitiveText(raw, {
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        tunerHost: "192.168.50.10",
+      });
+
+      expect(sanitized).toBe(
+        [
+          "The host is ready",
+          "The hostname is invalid",
+          "hostname <REDACTED_HOST> failed",
+          "server hostname status",
+          "Error on host: connection refused",
+          "Invalid tunerBaseUrl: missing hostname.",
+          "from host <REDACTED_TUNER_HOST>",
+        ].join("\n"),
+      );
+    });
   });
 });

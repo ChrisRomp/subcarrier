@@ -20,6 +20,8 @@ import {
 } from "./types.js";
 
 const DEFAULT_IDLE_GRACE_MS = 5_000;
+const MIN_STOP_RETRY_MS = 1_000;
+const MAX_STOP_RETRY_MS = 30_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 30_000;
 const CHANNEL_ID_PATTERN = /^\d+(?:\.\d+)?$/;
 
@@ -54,6 +56,9 @@ interface InternalLease {
   controllerViewerId: string | null;
   readonly viewerIds: string[];
   graceTimerHandle: unknown;
+  graceGeneration: number;
+  stopPending: boolean;
+  stopRetryAttempts: number;
 }
 
 export class TunerBroker {
@@ -80,8 +85,16 @@ export class TunerBroker {
     this.tunerIds = [...new Set(options.tunerIds)];
     this.driver = options.driver;
     this.clock = options.clock ?? DEFAULT_CLOCK;
-    this.idleGraceMs = options.idleGraceMs ?? DEFAULT_IDLE_GRACE_MS;
-    this.stopRetryMs = options.stopRetryMs ?? this.idleGraceMs;
+    const rawIdleGraceMs = options.idleGraceMs ?? DEFAULT_IDLE_GRACE_MS;
+    this.idleGraceMs =
+      Number.isFinite(rawIdleGraceMs) && rawIdleGraceMs >= 0
+        ? rawIdleGraceMs
+        : DEFAULT_IDLE_GRACE_MS;
+    const rawStopRetryMs = options.stopRetryMs ?? this.idleGraceMs;
+    this.stopRetryMs =
+      Number.isFinite(rawStopRetryMs) && rawStopRetryMs >= MIN_STOP_RETRY_MS
+        ? rawStopRetryMs
+        : MIN_STOP_RETRY_MS;
     this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? DEFAULT_HEARTBEAT_TIMEOUT_MS;
     this.getExternalOccupiedTuners = options.getExternalOccupiedTuners;
     this.onError = options.onError;
@@ -166,6 +179,9 @@ export class TunerBroker {
         controllerViewerId: viewerId,
         viewerIds: [viewerId],
         graceTimerHandle: undefined,
+        graceGeneration: 0,
+        stopPending: false,
+        stopRetryAttempts: 0,
       };
 
       const viewer: InternalViewer = {
@@ -232,6 +248,10 @@ export class TunerBroker {
 
       if (!isController) {
         const tunerLookup = await this.findFreeTuner();
+        if (this.isViewerExpired(viewer, this.clock.now())) {
+          this.pruneExpiredViewers();
+          return { ok: false, reason: "not_found" };
+        }
         if (!tunerLookup.ok) {
           return { ok: false, reason: tunerLookup.reason };
         }
@@ -251,6 +271,12 @@ export class TunerBroker {
           return { ok: false, reason: "stream_error" };
         }
 
+        if (this.isViewerExpired(viewer, this.clock.now())) {
+          this.pruneExpiredViewers();
+          await this.reclaimStartedDestination(newLeaseId, tunerId, channelId, generation);
+          return { ok: false, reason: "not_found" };
+        }
+
         this.detachViewerFromLease(viewer, lease);
         const newLease: InternalLease = {
           leaseId: newLeaseId,
@@ -260,6 +286,9 @@ export class TunerBroker {
           controllerViewerId: viewer.viewerId,
           viewerIds: [viewer.viewerId],
           graceTimerHandle: undefined,
+          graceGeneration: 0,
+          stopPending: false,
+          stopRetryAttempts: 0,
         };
         viewer.leaseId = newLeaseId;
         this.leases.set(newLeaseId, newLease);
@@ -286,12 +315,16 @@ export class TunerBroker {
           leaseId: lease.leaseId,
           tunerId: lease.tunerId,
         });
-        this.purgeLease(lease);
+        await this.cleanupLease(lease);
         return { ok: false, reason: "stream_error" };
       }
 
       lease.channelId = channelId;
       lease.generation = generation;
+      if (this.isViewerExpired(viewer, this.clock.now())) {
+        this.pruneExpiredViewers();
+        return { ok: false, reason: "not_found" };
+      }
 
       return {
         ok: true,
@@ -362,7 +395,23 @@ export class TunerBroker {
       if (!lease || lease.generation !== generation) {
         return;
       }
-      this.purgeLease(lease);
+      await this.cleanupLease(lease);
+    });
+  }
+
+  handleConfirmedStop(leaseId: string, generationId: string): Promise<void> {
+    return this.enqueue(async () => {
+      const lease = this.leases.get(leaseId);
+      if (
+        !lease ||
+        lease.generation !== generationId ||
+        !lease.stopPending ||
+        lease.viewerIds.length > 0
+      ) {
+        return;
+      }
+      this.cancelGraceStop(lease);
+      this.leases.delete(leaseId);
     });
   }
 
@@ -391,6 +440,9 @@ export class TunerBroker {
         return { ok: false, reason: "forbidden" };
       }
 
+      viewer.lastHeartbeatAt = this.clock.now();
+      this.rescheduleHeartbeatSweep();
+
       let generation: string;
       try {
         const retuned = await this.driver.retune({
@@ -407,14 +459,16 @@ export class TunerBroker {
           leaseId: lease.leaseId,
           tunerId: lease.tunerId,
         });
-        this.purgeLease(lease);
+        await this.cleanupLease(lease);
         return { ok: false, reason: "stream_error" };
       }
 
       lease.quality = quality;
       lease.generation = generation;
-      viewer.lastHeartbeatAt = this.clock.now();
-      this.rescheduleHeartbeatSweep();
+      if (this.isViewerExpired(viewer, this.clock.now())) {
+        this.pruneExpiredViewers();
+        return { ok: false, reason: "not_found" };
+      }
 
       return {
         ok: true,
@@ -574,9 +628,8 @@ export class TunerBroker {
     }
   }
 
-  private purgeLease(lease: InternalLease): void {
+  private async cleanupLease(lease: InternalLease): Promise<void> {
     this.cancelGraceStop(lease);
-    this.leases.delete(lease.leaseId);
     for (const viewerId of lease.viewerIds) {
       const viewer = this.viewersById.get(viewerId);
       if (viewer) {
@@ -586,7 +639,37 @@ export class TunerBroker {
     }
     lease.viewerIds.length = 0;
     lease.controllerViewerId = null;
+    lease.stopPending = true;
     this.rescheduleHeartbeatSweep();
+
+    try {
+      await this.driver.stop({
+        leaseId: lease.leaseId,
+        tunerId: lease.tunerId,
+        generation: lease.generation,
+      });
+    } catch (error) {
+      this.reportError(error, {
+        operation: "stop",
+        leaseId: lease.leaseId,
+        tunerId: lease.tunerId,
+      });
+      if (this.leases.get(lease.leaseId) === lease && lease.viewerIds.length === 0) {
+        this.scheduleStopRetry(lease);
+      }
+      return;
+    }
+
+    if (this.leases.get(lease.leaseId) === lease) {
+      this.leases.delete(lease.leaseId);
+    }
+  }
+
+  private scheduleStopRetry(lease: InternalLease): void {
+    const attempt = lease.stopRetryAttempts;
+    lease.stopRetryAttempts = attempt + 1;
+    const delayMs = Math.min(MAX_STOP_RETRY_MS, this.stopRetryMs * 2 ** Math.min(attempt, 10));
+    this.scheduleGraceStop(lease, delayMs);
   }
 
   private scheduleGraceStop(lease: InternalLease, delayMs = this.idleGraceMs): void {
@@ -594,9 +677,10 @@ export class TunerBroker {
     if (this.disposed) {
       return;
     }
+    const graceGeneration = lease.graceGeneration;
     lease.graceTimerHandle = this.clock.setTimeout(() => {
       lease.graceTimerHandle = undefined;
-      void this.stopLeaseIfEmpty(lease.leaseId).catch((error) => {
+      void this.stopLeaseIfEmpty(lease.leaseId, graceGeneration).catch((error) => {
         this.reportError(error, {
           operation: "stop",
           leaseId: lease.leaseId,
@@ -607,19 +691,60 @@ export class TunerBroker {
   }
 
   private cancelGraceStop(lease: InternalLease): void {
+    lease.graceGeneration += 1;
     if (lease.graceTimerHandle !== undefined) {
       this.clock.clearTimeout(lease.graceTimerHandle);
       lease.graceTimerHandle = undefined;
     }
   }
 
-  private stopLeaseIfEmpty(leaseId: string): Promise<void> {
+  private async reclaimStartedDestination(
+    leaseId: string,
+    tunerId: string,
+    channelId: string,
+    generation: string,
+  ): Promise<void> {
+    try {
+      await this.driver.stop({
+        leaseId,
+        tunerId,
+        generation,
+      });
+    } catch (error) {
+      this.reportError(error, {
+        operation: "stop",
+        leaseId,
+        tunerId,
+      });
+      const orphanLease: InternalLease = {
+        leaseId,
+        tunerId,
+        channelId,
+        generation,
+        controllerViewerId: null,
+        viewerIds: [],
+        graceTimerHandle: undefined,
+        graceGeneration: 0,
+        stopPending: true,
+        stopRetryAttempts: 0,
+      };
+      this.leases.set(leaseId, orphanLease);
+      this.scheduleStopRetry(orphanLease);
+    }
+  }
+
+  private stopLeaseIfEmpty(leaseId: string, expectedGraceGeneration: number): Promise<void> {
     return this.enqueue(async () => {
       const lease = this.leases.get(leaseId);
-      if (!lease || lease.viewerIds.length > 0) {
+      if (
+        !lease ||
+        lease.viewerIds.length > 0 ||
+        lease.graceGeneration !== expectedGraceGeneration
+      ) {
         return;
       }
       this.cancelGraceStop(lease);
+      lease.stopPending = true;
       try {
         await this.driver.stop({
           leaseId: lease.leaseId,
@@ -633,7 +758,7 @@ export class TunerBroker {
           tunerId: lease.tunerId,
         });
         if (this.leases.get(leaseId) === lease && lease.viewerIds.length === 0) {
-          this.scheduleGraceStop(lease, this.stopRetryMs);
+          this.scheduleStopRetry(lease);
         }
         return;
       }
@@ -659,7 +784,7 @@ export class TunerBroker {
 
   private findLeaseByChannel(channelId: string): InternalLease | undefined {
     for (const lease of this.leases.values()) {
-      if (lease.channelId === channelId) {
+      if (!lease.stopPending && lease.channelId === channelId) {
         return lease;
       }
     }
@@ -710,11 +835,13 @@ export class TunerBroker {
     let reclaimStopFailed = false;
     for (const lease of this.leases.values()) {
       if (
+        !lease.stopPending &&
         lease.viewerIds.length === 0 &&
         configured.has(lease.tunerId) &&
         !external.has(lease.tunerId)
       ) {
         this.cancelGraceStop(lease);
+        lease.stopPending = true;
         try {
           await this.driver.stop({
             leaseId: lease.leaseId,
@@ -729,7 +856,7 @@ export class TunerBroker {
             tunerId: lease.tunerId,
           });
           if (this.leases.get(lease.leaseId) === lease && lease.viewerIds.length === 0) {
-            this.scheduleGraceStop(lease, this.stopRetryMs);
+            this.scheduleStopRetry(lease);
           }
           continue;
         }

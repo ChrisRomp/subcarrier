@@ -975,7 +975,7 @@ describe("TunerBroker", () => {
     broker.dispose();
   });
 
-  it("removes only the exact matching lease and all its viewers on handleStreamExit without calling stop", async () => {
+  it("removes only the exact matching lease and all its viewers on handleStreamExit once stop cleanup returns", async () => {
     const clock = new FakeClock();
     const driver = new FakeStreamDriver();
     const broker = new TunerBroker({
@@ -998,20 +998,26 @@ describe("TunerBroker", () => {
     }
     expect(retuned.session.generation).toBe("gen-3");
 
-    // Stale generation exit must be ignored
+    // Stale generation exit must be ignored without calling driver.stop
     await broker.handleStreamExit(c1.session.leaseId, c1.session.generation);
     expect(broker.getSession(c1.session.viewerToken)?.channelId).toBe("9.1");
     expect(broker.getSession(f1.session.viewerToken)?.channelId).toBe("9.1");
     expect(broker.getSnapshot().leases).toHaveLength(2);
     expect(driver.stopCalls).toHaveLength(0);
 
-    // Exact generation exit removes lease1 and all its viewers without calling driver.stop
+    // Exact generation exit invalidates all viewers and deletes lease1 once driver.stop confirms cleanup
     await broker.handleStreamExit(c1.session.leaseId, retuned.session.generation);
     expect(broker.getSession(c1.session.viewerToken)).toBeUndefined();
     expect(broker.getSession(f1.session.viewerToken)).toBeUndefined();
     expect(broker.getSession(c2.session.viewerToken)?.channelId).toBe("7.1");
     expect(broker.getSnapshot().leases).toHaveLength(1);
-    expect(driver.stopCalls).toHaveLength(0);
+    expect(driver.stopCalls).toEqual([
+      {
+        leaseId: c1.session.leaseId,
+        tunerId: "tuner0",
+        generation: retuned.session.generation,
+      },
+    ]);
 
     // tuner0 is freed and can be reallocated
     const c3 = await broker.tune({ channelId: "11.1" });
@@ -1020,11 +1026,22 @@ describe("TunerBroker", () => {
       expect(c3.session.tunerId).toBe("tuner0");
     }
 
-    // Also cancels grace timer when exiting during grace period without calling driver.stop
+    // Also cancels grace timer when exiting during grace period so grace expiry does not double-stop
     await broker.leave(c2.session.viewerToken);
     await broker.handleStreamExit(c2.session.leaseId, c2.session.generation);
     await clock.advanceBy(5_000);
-    expect(driver.stopCalls).toHaveLength(0);
+    expect(driver.stopCalls).toEqual([
+      {
+        leaseId: c1.session.leaseId,
+        tunerId: "tuner0",
+        generation: retuned.session.generation,
+      },
+      {
+        leaseId: c2.session.leaseId,
+        tunerId: "tuner1",
+        generation: c2.session.generation,
+      },
+    ]);
     expect(broker.getSnapshot().leases).toHaveLength(1);
 
     broker.dispose();
@@ -1077,12 +1094,13 @@ describe("TunerBroker", () => {
       expect(reportedErrors[0]?.operation).toBe("stop");
       expect(reportedErrors[0]?.leaseId).toBe(v1.session.leaseId);
 
-      // Reclaim attempt while stop still fails returns stream_error and retains lease
+      // Reclaim attempt while stopPending returns busy without invoking driver.stop or resetting retry
       const blocked = await broker.tune({ channelId: "7.1" });
-      expect(blocked).toEqual({ ok: false, reason: "stream_error" });
+      expect(blocked).toEqual({ ok: false, reason: "busy" });
+      expect(driver.stopCalls).toHaveLength(1);
       expect(broker.getSnapshot().leases).toHaveLength(1);
 
-      // Retry succeeds -> lease is deleted and tuner0 is free
+      // Scheduled retry succeeds after stopRetryMs (1000ms) -> lease is deleted and tuner0 is free
       failStop = false;
       await clock.advanceBy(1_000);
       expect(broker.getSnapshot().leases).toHaveLength(0);
@@ -1488,6 +1506,1118 @@ describe("TunerBroker", () => {
     expect(staleChRes).toEqual({ ok: false, reason: "not_found" });
     expect(staleLeaveRes).toEqual({ ok: false, reason: "not_found" });
     expect(broker.getSession(c.session.viewerToken)?.leaseId).toBe(other.session.leaseId);
+
+    broker.dispose();
+  });
+
+  it("clamps stop retry delay to a positive minimum when idleGraceMs is 0 or stopRetryMs is 0", async () => {
+    const clock = new FakeClock();
+    const driver = new FakeStreamDriver();
+    const reportedErrors: Array<{ operation: string }> = [];
+    const broker = new TunerBroker({
+      tunerIds: ["tuner0"],
+      driver,
+      clock,
+      idleGraceMs: 0,
+      onError: (_error, context) => {
+        reportedErrors.push({ operation: context.operation });
+      },
+    });
+
+    const v1 = await broker.tune({ channelId: "5.1" });
+    if (!v1.ok) {
+      throw new Error("expected tune to succeed");
+    }
+
+    // Fail the first 5 stop attempts so a 0ms tight loop would immediately burn through all 5 at t=0
+    driver.onStop = async () => {
+      if (driver.stopCalls.length <= 5) {
+        throw new Error("stop failed");
+      }
+    };
+
+    await broker.leave(v1.session.viewerToken);
+
+    // Initial grace stop fires at 0ms (idleGraceMs: 0), fails once, and must NOT tight-loop at 0ms
+    await clock.advanceBy(0);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(1);
+    expect(reportedErrors).toHaveLength(1);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+
+    // Still waiting for the clamped minimum retry delay (1000ms)
+    await clock.advanceBy(999);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(1);
+
+    // At 1000ms, exactly one retry fires
+    await clock.advanceBy(1);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(2);
+    expect(reportedErrors).toHaveLength(2);
+
+    // Explicit stopRetryMs: 0 is also clamped to the positive minimum
+    broker.dispose();
+
+    const clock2 = new FakeClock();
+    const driver2 = new FakeStreamDriver();
+    driver2.onStop = async () => {
+      if (driver2.stopCalls.length <= 5) {
+        throw new Error("stop failed");
+      }
+    };
+    const broker2 = new TunerBroker({
+      tunerIds: ["tuner0"],
+      driver: driver2,
+      clock: clock2,
+      idleGraceMs: 500,
+      stopRetryMs: 0,
+    });
+
+    const v2 = await broker2.tune({ channelId: "5.1" });
+    if (!v2.ok) {
+      throw new Error("expected tune to succeed");
+    }
+    await broker2.leave(v2.session.viewerToken);
+    await clock2.advanceBy(500);
+    await broker2.sweepExpiredViewers();
+    expect(driver2.stopCalls).toHaveLength(1);
+
+    await clock2.advanceBy(999);
+    await broker2.sweepExpiredViewers();
+    expect(driver2.stopCalls).toHaveLength(1);
+
+    await clock2.advanceBy(1);
+    await broker2.sweepExpiredViewers();
+    expect(driver2.stopCalls).toHaveLength(2);
+
+    broker2.dispose();
+  });
+
+  it("ignores a fired queued old grace timer after the lease is rejoined and re-left", async () => {
+    const clock = new FakeClock();
+    const driver = new FakeStreamDriver();
+    let tokenSeq = 0;
+    const broker = new TunerBroker({
+      tunerIds: ["tuner0", "tuner1"],
+      driver,
+      clock,
+      idleGraceMs: 5_000,
+      createToken: () => `tok-${++tokenSeq}`,
+    });
+
+    const v1 = await broker.tune({ channelId: "5.1" });
+    if (!v1.ok) {
+      throw new Error("expected tune to succeed");
+    }
+    expect(v1.session.viewerToken).toBe("tok-1");
+
+    // v1 leaves at t=0 -> schedules Timer #1 for t=5000
+    await broker.leave(v1.session.viewerToken);
+    expect(driver.stopCalls).toHaveLength(0);
+
+    // At t=4000, block the mutation queue with a slow tune on another channel
+    await clock.advanceBy(4_000);
+    let releaseSlowStart!: () => void;
+    driver.onStart = () =>
+      new Promise<void>((resolve) => {
+        releaseSlowStart = resolve;
+      });
+    const slowOther = broker.tune({ channelId: "7.1" });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(driver.startCalls).toHaveLength(2);
+
+    // Queue a rejoin of 5.1 (will receive tok-3 after slowOther gets tok-2) and an immediate re-leave
+    const rejoin = broker.tune({ channelId: "5.1" });
+    const reLeave = broker.leave("tok-3");
+
+    // Advance to t=5000 while slowOther is still blocked: Timer #1 fires and enqueues stopLeaseIfEmpty behind reLeave
+    await clock.advanceBy(1_000);
+    expect(driver.stopCalls).toHaveLength(0);
+
+    // Release slowOther: slowOther -> rejoin -> reLeave (schedules Timer #2 for t=10000) -> stale Timer #1 stop
+    driver.onStart = undefined;
+    releaseSlowStart();
+    const [otherRes, rejoinRes, reLeaveRes] = await Promise.all([slowOther, rejoin, reLeave]);
+    await broker.sweepExpiredViewers();
+
+    expect(otherRes.ok).toBe(true);
+    expect(rejoinRes.ok).toBe(true);
+    if (rejoinRes.ok) {
+      expect(rejoinRes.session.leaseId).toBe(v1.session.leaseId);
+      expect(rejoinRes.session.viewerToken).toBe("tok-3");
+    }
+    expect(reLeaveRes).toEqual({ ok: true });
+
+    // Stale Timer #1 must NOT have stopped the lease early
+    expect(driver.stopCalls).toHaveLength(0);
+    expect(broker.getSnapshot().leases.some((l) => l.leaseId === v1.session.leaseId)).toBe(true);
+
+    // New grace period runs full 5000ms from t=5000 to t=10000
+    await clock.advanceBy(4_999);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(0);
+
+    await clock.advanceBy(1);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toEqual([
+      {
+        leaseId: v1.session.leaseId,
+        tunerId: "tuner0",
+        generation: "gen-1",
+      },
+    ]);
+
+    broker.dispose();
+  });
+
+  it("stops and reclaims newly started destination if follower expires during async changeChannel", async () => {
+    const clock = new FakeClock();
+    const driver = new FakeStreamDriver();
+    const reportedErrors: Array<{ operation: string; tunerId?: string }> = [];
+    const broker = new TunerBroker({
+      tunerIds: ["tuner0", "tuner1"],
+      driver,
+      clock,
+      heartbeatTimeoutMs: 10_000,
+      idleGraceMs: 0,
+      onError: (_error, context) => {
+        reportedErrors.push({
+          operation: context.operation,
+          ...(context.tunerId !== undefined ? { tunerId: context.tunerId } : {}),
+        });
+      },
+    });
+
+    const c1 = await broker.tune({ channelId: "5.1" });
+    const f1 = await broker.tune({ channelId: "5.1" });
+    if (!c1.ok || !f1.ok) {
+      throw new Error("expected tunes to succeed");
+    }
+
+    // Follower requests inactive channel 9.1; driver.start blocks past heartbeatTimeoutMs
+    let releaseStart!: () => void;
+    driver.onStart = () =>
+      new Promise<void>((resolve) => {
+        releaseStart = resolve;
+      });
+    const pendingChange = broker.changeChannel(f1.session.viewerToken, "9.1");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(driver.startCalls).toHaveLength(2);
+
+    // Controller heartbeats at t=6s (stays alive), follower does not
+    await clock.advanceBy(6_000);
+    expect((await broker.heartbeat(c1.session.viewerToken)).ok).toBe(true);
+
+    // Advance to t=10s -> follower is now expired; finish driver.start
+    await clock.advanceBy(4_000);
+    driver.onStart = undefined;
+    releaseStart();
+
+    const changeRes = await pendingChange;
+    expect(changeRes).toEqual({ ok: false, reason: "not_found" });
+    expect(broker.getSession(f1.session.viewerToken)).toBeUndefined();
+    expect(broker.getSession(c1.session.viewerToken)?.role).toBe("controller");
+    expect(broker.getSession(c1.session.viewerToken)?.channelId).toBe("5.1");
+
+    // Newly started destination on tuner1 must have been stopped and reclaimed immediately
+    expect(driver.stopCalls).toHaveLength(1);
+    expect(driver.stopCalls[0]).toEqual({
+      leaseId: driver.startCalls[1]!.leaseId,
+      tunerId: "tuner1",
+      generation: "gen-2",
+    });
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+
+    // tuner1 is free again
+    expect((await broker.heartbeat(c1.session.viewerToken)).ok).toBe(true);
+    const f2 = await broker.tune({ channelId: "5.1" });
+    if (!f2.ok) {
+      throw new Error("expected second follower tune to succeed");
+    }
+
+    // If cleanup stop fails after follower expiry, broker tracks orphan lease and retries after clamped stopRetryMs
+    let failCleanupStop = true;
+    driver.onStop = async () => {
+      if (failCleanupStop) {
+        throw new Error("cleanup stop failed");
+      }
+    };
+    let releaseStart2!: () => void;
+    driver.onStart = () =>
+      new Promise<void>((resolve) => {
+        releaseStart2 = resolve;
+      });
+    const pendingChange2 = broker.changeChannel(f2.session.viewerToken, "11.1");
+    await Promise.resolve();
+    await Promise.resolve();
+
+    await clock.advanceBy(6_000);
+    expect((await broker.heartbeat(c1.session.viewerToken)).ok).toBe(true);
+    await clock.advanceBy(4_000);
+    driver.onStart = undefined;
+    releaseStart2();
+
+    expect(await pendingChange2).toEqual({ ok: false, reason: "not_found" });
+    expect(reportedErrors).toContainEqual({ operation: "stop", tunerId: "tuner1" });
+    // Orphan lease retained while stop failed so tuner1 cannot be double-allocated
+    expect(broker.getSnapshot().leases).toHaveLength(2);
+    expect(broker.getSnapshot().leases[1]?.inGracePeriod).toBe(true);
+
+    // Retry fires after clamped minimum 1000ms (since idleGraceMs=0) and frees tuner1
+    failCleanupStop = false;
+    await clock.advanceBy(999);
+    await broker.sweepExpiredViewers();
+    expect(broker.getSnapshot().leases).toHaveLength(2);
+
+    await clock.advanceBy(1);
+    await broker.sweepExpiredViewers();
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+
+    broker.dispose();
+  });
+
+  it("does not revive an expired controller when changeQuality retune finishes after heartbeat timeout", async () => {
+    const clock = new FakeClock();
+    const driver = new FakeStreamDriver();
+    const broker = new TunerBroker({
+      tunerIds: ["tuner0"],
+      driver,
+      clock,
+      heartbeatTimeoutMs: 10_000,
+      idleGraceMs: 2_000,
+    });
+
+    const c1 = await broker.tune({ channelId: "5.1", quality: "heavy" });
+    const f1 = await broker.tune({ channelId: "5.1" });
+    if (!c1.ok || !f1.ok) {
+      throw new Error("expected tunes to succeed");
+    }
+
+    let releaseRetune!: () => void;
+    driver.onRetune = () =>
+      new Promise<void>((resolve) => {
+        releaseRetune = resolve;
+      });
+    const pendingQuality = broker.changeQuality(c1.session.viewerToken, "internet720");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(driver.retuneCalls).toHaveLength(1);
+
+    // Follower stays alive; controller does not heartbeat
+    await clock.advanceBy(6_000);
+    expect((await broker.heartbeat(f1.session.viewerToken)).ok).toBe(true);
+
+    // Controller expires at t=10s while retune is still in flight
+    await clock.advanceBy(4_000);
+    driver.onRetune = undefined;
+    releaseRetune();
+
+    expect(await pendingQuality).toEqual({ ok: false, reason: "not_found" });
+    expect(broker.getSession(c1.session.viewerToken)).toBeUndefined();
+    expect(await broker.heartbeat(c1.session.viewerToken)).toEqual({
+      ok: false,
+      reason: "not_found",
+    });
+
+    // Live follower is promoted to controller and sees the updated quality + generation
+    const f1Session = broker.getSession(f1.session.viewerToken);
+    expect(f1Session?.role).toBe("controller");
+    expect(f1Session?.quality).toBe("internet720");
+    expect(f1Session?.generation).toBe("gen-2");
+
+    // Sole controller expiring during changeQuality puts lease into grace and stops with the new generation
+    await broker.sweepExpiredViewers();
+    let releaseRetune2!: () => void;
+    driver.onRetune = () =>
+      new Promise<void>((resolve) => {
+        releaseRetune2 = resolve;
+      });
+    const pendingQuality2 = broker.changeQuality(f1.session.viewerToken, "mobile");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(driver.retuneCalls).toHaveLength(2);
+
+    await clock.advanceBy(10_000);
+    driver.onRetune = undefined;
+    releaseRetune2();
+
+    expect(await pendingQuality2).toEqual({ ok: false, reason: "not_found" });
+    expect(broker.getSession(f1.session.viewerToken)).toBeUndefined();
+    expect(broker.getSnapshot().leases[0]?.inGracePeriod).toBe(true);
+
+    await clock.advanceBy(2_000);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toEqual([
+      {
+        leaseId: c1.session.leaseId,
+        tunerId: "tuner0",
+        generation: "gen-3",
+      },
+    ]);
+
+    broker.dispose();
+  });
+
+  it("does not revive an expired controller when changeChannel retune finishes after heartbeat timeout", async () => {
+    const clock = new FakeClock();
+    const driver = new FakeStreamDriver();
+    const broker = new TunerBroker({
+      tunerIds: ["tuner0"],
+      driver,
+      clock,
+      heartbeatTimeoutMs: 10_000,
+      idleGraceMs: 2_000,
+    });
+
+    const c1 = await broker.tune({ channelId: "5.1" });
+    const f1 = await broker.tune({ channelId: "5.1" });
+    if (!c1.ok || !f1.ok) {
+      throw new Error("expected tunes to succeed");
+    }
+
+    let releaseRetune!: () => void;
+    driver.onRetune = () =>
+      new Promise<void>((resolve) => {
+        releaseRetune = resolve;
+      });
+    const pendingChange = broker.changeChannel(c1.session.viewerToken, "9.1");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(driver.retuneCalls).toHaveLength(1);
+
+    // Follower heartbeats at t=6s; controller does not
+    await clock.advanceBy(6_000);
+    expect((await broker.heartbeat(f1.session.viewerToken)).ok).toBe(true);
+
+    // Controller expires at t=10s; retune completes
+    await clock.advanceBy(4_000);
+    driver.onRetune = undefined;
+    releaseRetune();
+
+    expect(await pendingChange).toEqual({ ok: false, reason: "not_found" });
+    expect(broker.getSession(c1.session.viewerToken)).toBeUndefined();
+
+    // Surviving follower becomes controller on the retuned channel + generation
+    const f1Session = broker.getSession(f1.session.viewerToken);
+    expect(f1Session?.role).toBe("controller");
+    expect(f1Session?.channelId).toBe("9.1");
+    expect(f1Session?.generation).toBe("gen-2");
+
+    // If the controller DOES heartbeat during a long retune, the mutation succeeds
+    await broker.sweepExpiredViewers();
+    let releaseRetune2!: () => void;
+    driver.onRetune = () =>
+      new Promise<void>((resolve) => {
+        releaseRetune2 = resolve;
+      });
+    const pendingHealthyChange = broker.changeChannel(f1.session.viewerToken, "11.1");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(driver.retuneCalls).toHaveLength(2);
+
+    await clock.advanceBy(6_000);
+    expect((await broker.heartbeat(f1.session.viewerToken)).ok).toBe(true);
+    await clock.advanceBy(6_000);
+    driver.onRetune = undefined;
+    releaseRetune2();
+
+    const healthyRes = await pendingHealthyChange;
+    expect(healthyRes.ok).toBe(true);
+    if (healthyRes.ok) {
+      expect(healthyRes.session.channelId).toBe("11.1");
+      expect(healthyRes.session.role).toBe("controller");
+      expect(healthyRes.session.generation).toBe("gen-3");
+    }
+
+    broker.dispose();
+  });
+
+  it("does not allow a same-channel tune to join a lease after grace stop fails and preserves cleanup retries", async () => {
+    const clock = new FakeClock();
+    const driver = new FakeStreamDriver();
+    const reportedErrors: Array<{ operation: string; leaseId?: string }> = [];
+    const broker = new TunerBroker({
+      tunerIds: ["tuner0"],
+      driver,
+      clock,
+      idleGraceMs: 2_000,
+      stopRetryMs: 1_000,
+      onError: (_error, context) => {
+        reportedErrors.push({
+          operation: context.operation,
+          ...(context.leaseId !== undefined ? { leaseId: context.leaseId } : {}),
+        });
+      },
+    });
+
+    const v1 = await broker.tune({ channelId: "5.1" });
+    if (!v1.ok) {
+      throw new Error("expected initial tune to succeed");
+    }
+    expect(driver.startCalls).toHaveLength(1);
+
+    await broker.leave(v1.session.viewerToken);
+
+    let failStop = true;
+    driver.onStop = async () => {
+      if (failStop) {
+        throw new Error("stop failed");
+      }
+    };
+
+    // Grace stop fires and rejects -> lease remains reserved for cleanup retry
+    await clock.advanceBy(2_000);
+    expect(driver.stopCalls).toHaveLength(1);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+    expect(broker.getSnapshot().leases[0]?.viewerIds).toEqual([]);
+
+    // Same-channel tune must not join the failed-stop lease or bypass its retry backoff
+    const blocked = await broker.tune({ channelId: "5.1" });
+    expect(blocked).toEqual({ ok: false, reason: "busy" });
+    expect(driver.stopCalls).toHaveLength(1);
+    expect(driver.startCalls).toHaveLength(1);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+    expect(broker.getSnapshot().leases[0]?.leaseId).toBe(v1.session.leaseId);
+    expect(broker.getSnapshot().leases[0]?.viewerIds).toEqual([]);
+    expect(broker.getSnapshot().leases[0]?.controllerViewerId).toBeNull();
+    expect(reportedErrors).toEqual([
+      { operation: "stop", leaseId: v1.session.leaseId },
+    ]);
+
+    // Once the scheduled retry succeeds, same-channel tune allocates the freed tuner with a fresh generation
+    failStop = false;
+    await clock.advanceBy(1_000);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(2);
+    expect(broker.getSnapshot().leases).toHaveLength(0);
+
+    const v2 = await broker.tune({ channelId: "5.1" });
+    expect(v2.ok).toBe(true);
+    if (v2.ok) {
+      expect(v2.session.tunerId).toBe("tuner0");
+      expect(v2.session.leaseId).not.toBe(v1.session.leaseId);
+      expect(v2.session.generation).toBe("gen-2");
+      expect(v2.session.role).toBe("controller");
+    }
+    expect(driver.stopCalls).toHaveLength(2);
+    expect(driver.startCalls).toHaveLength(2);
+
+    broker.dispose();
+  });
+
+  it("retains a stopPending cleanup lease and retries stop on controller channel retune failure until cleanup succeeds", async () => {
+    const clock = new FakeClock();
+    const driver = new FakeStreamDriver();
+    const reportedErrors: Array<{ operation: string; leaseId?: string; tunerId?: string }> = [];
+    const broker = new TunerBroker({
+      tunerIds: ["tuner0"],
+      driver,
+      clock,
+      idleGraceMs: 0,
+      onError: (_error, context) => {
+        reportedErrors.push({
+          operation: context.operation,
+          ...(context.leaseId !== undefined ? { leaseId: context.leaseId } : {}),
+          ...(context.tunerId !== undefined ? { tunerId: context.tunerId } : {}),
+        });
+      },
+    });
+
+    const c1 = await broker.tune({ channelId: "5.1", quality: "heavy" });
+    const f1 = await broker.tune({ channelId: "5.1" });
+    if (!c1.ok || !f1.ok) {
+      throw new Error("expected tunes to succeed");
+    }
+
+    let failStop = true;
+    driver.onRetune = async () => {
+      throw new Error("retune stop failed");
+    };
+    driver.onStop = async () => {
+      if (failStop) {
+        throw new Error("still stopping");
+      }
+    };
+
+    expect(await broker.changeChannel(c1.session.viewerToken, "9.1")).toEqual({
+      ok: false,
+      reason: "stream_error",
+    });
+
+    // All viewer sessions are immediately invalidated
+    expect(broker.getSession(c1.session.viewerToken)).toBeUndefined();
+    expect(broker.getSession(f1.session.viewerToken)).toBeUndefined();
+    expect(await broker.heartbeat(c1.session.viewerToken)).toEqual({
+      ok: false,
+      reason: "not_found",
+    });
+    expect(await broker.heartbeat(f1.session.viewerToken)).toEqual({
+      ok: false,
+      reason: "not_found",
+    });
+
+    // Empty cleanup lease remains reserved so tuner0 cannot be double-allocated
+    expect(broker.getSnapshot().leases).toEqual([
+      {
+        leaseId: c1.session.leaseId,
+        tunerId: "tuner0",
+        channelId: "5.1",
+        quality: "heavy",
+        generation: "gen-1",
+        controllerViewerId: null,
+        viewerIds: [],
+        inGracePeriod: true,
+      },
+    ]);
+    expect(driver.stopCalls).toEqual([
+      {
+        leaseId: c1.session.leaseId,
+        tunerId: "tuner0",
+        generation: "gen-1",
+      },
+    ]);
+    expect(reportedErrors).toEqual([
+      { operation: "retune", leaseId: c1.session.leaseId, tunerId: "tuner0" },
+      { operation: "stop", leaseId: c1.session.leaseId, tunerId: "tuner0" },
+    ]);
+
+    // Same-channel tune skips the stopPending lease and does not bypass scheduled retry backoff
+    expect(await broker.tune({ channelId: "5.1" })).toEqual({
+      ok: false,
+      reason: "busy",
+    });
+    expect(driver.stopCalls).toHaveLength(1);
+    expect(driver.startCalls).toHaveLength(1);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+
+    // First scheduled retry fires after clamped 1000ms
+    await clock.advanceBy(999);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(1);
+
+    await clock.advanceBy(1);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(2);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+
+    // Once stop succeeds on next backed-off retry (2x = 2000ms), cleanup lease is deleted and tuner0 is reusable
+    failStop = false;
+    await clock.advanceBy(2_000);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(3);
+    expect(broker.getSnapshot().leases).toHaveLength(0);
+
+    driver.onRetune = undefined;
+    const c2 = await broker.tune({ channelId: "7.1" });
+    expect(c2.ok).toBe(true);
+    if (c2.ok) {
+      expect(c2.session.tunerId).toBe("tuner0");
+      expect(c2.session.leaseId).not.toBe(c1.session.leaseId);
+      expect(c2.session.generation).toBe("gen-2");
+    }
+
+    broker.dispose();
+  });
+
+  it("retains a stopPending cleanup lease and retries stop on controller quality retune failure until cleanup succeeds", async () => {
+    const clock = new FakeClock();
+    const driver = new FakeStreamDriver();
+    const reportedErrors: Array<{ operation: string; leaseId?: string; tunerId?: string }> = [];
+    const broker = new TunerBroker({
+      tunerIds: ["tuner0"],
+      driver,
+      clock,
+      idleGraceMs: 3_000,
+      stopRetryMs: 1_000,
+      onError: (_error, context) => {
+        reportedErrors.push({
+          operation: context.operation,
+          ...(context.leaseId !== undefined ? { leaseId: context.leaseId } : {}),
+          ...(context.tunerId !== undefined ? { tunerId: context.tunerId } : {}),
+        });
+      },
+    });
+
+    const c1 = await broker.tune({ channelId: "5.1", quality: "heavy" });
+    const f1 = await broker.tune({ channelId: "5.1" });
+    if (!c1.ok || !f1.ok) {
+      throw new Error("expected tunes to succeed");
+    }
+
+    let failStop = true;
+    driver.onRetune = async () => {
+      throw new Error("quality retune stop failed");
+    };
+    driver.onStop = async () => {
+      if (failStop) {
+        throw new Error("still stopping");
+      }
+    };
+
+    expect(await broker.changeQuality(c1.session.viewerToken, "internet720")).toEqual({
+      ok: false,
+      reason: "stream_error",
+    });
+
+    // All viewer sessions are immediately invalidated
+    expect(broker.getSession(c1.session.viewerToken)).toBeUndefined();
+    expect(broker.getSession(f1.session.viewerToken)).toBeUndefined();
+    expect(await broker.heartbeat(c1.session.viewerToken)).toEqual({
+      ok: false,
+      reason: "not_found",
+    });
+    expect(await broker.heartbeat(f1.session.viewerToken)).toEqual({
+      ok: false,
+      reason: "not_found",
+    });
+
+    // Cleanup lease remains reserved on tuner0
+    expect(broker.getSnapshot().leases).toEqual([
+      {
+        leaseId: c1.session.leaseId,
+        tunerId: "tuner0",
+        channelId: "5.1",
+        quality: "heavy",
+        generation: "gen-1",
+        controllerViewerId: null,
+        viewerIds: [],
+        inGracePeriod: true,
+      },
+    ]);
+    expect(driver.stopCalls).toHaveLength(1);
+    expect(reportedErrors).toEqual([
+      { operation: "retune", leaseId: c1.session.leaseId, tunerId: "tuner0" },
+      { operation: "stop", leaseId: c1.session.leaseId, tunerId: "tuner0" },
+    ]);
+
+    // Scheduled retry fires after stopRetryMs (1000ms), not idleGraceMs (3000ms)
+    await clock.advanceBy(999);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(1);
+
+    await clock.advanceBy(1);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(2);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+
+    // Same-channel tune skips stopPending lease without bypassing retry backoff
+    expect(await broker.tune({ channelId: "5.1" })).toEqual({
+      ok: false,
+      reason: "busy",
+    });
+    expect(driver.stopCalls).toHaveLength(2);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+
+    // Once stop succeeds on next backed-off retry (2x = 2000ms), tuner0 is freed for a fresh lease/generation
+    failStop = false;
+    driver.onRetune = undefined;
+    await clock.advanceBy(2_000);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(3);
+    expect(broker.getSnapshot().leases).toHaveLength(0);
+
+    const c2 = await broker.tune({ channelId: "5.1" });
+    expect(c2.ok).toBe(true);
+    if (c2.ok) {
+      expect(c2.session.tunerId).toBe("tuner0");
+      expect(c2.session.leaseId).not.toBe(c1.session.leaseId);
+      expect(c2.session.generation).toBe("gen-2");
+      expect(c2.session.role).toBe("controller");
+    }
+    expect(driver.stopCalls).toHaveLength(3);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+
+    broker.dispose();
+  });
+
+  it("retains a stopPending cleanup lease and retries stop on handleStreamExit when cleanup is still pending", async () => {
+    const clock = new FakeClock();
+    const driver = new FakeStreamDriver();
+    const reportedErrors: Array<{ operation: string; leaseId?: string; tunerId?: string }> = [];
+    const broker = new TunerBroker({
+      tunerIds: ["tuner0"],
+      driver,
+      clock,
+      idleGraceMs: 5_000,
+      stopRetryMs: 0,
+      onError: (_error, context) => {
+        reportedErrors.push({
+          operation: context.operation,
+          ...(context.leaseId !== undefined ? { leaseId: context.leaseId } : {}),
+          ...(context.tunerId !== undefined ? { tunerId: context.tunerId } : {}),
+        });
+      },
+    });
+
+    const c1 = await broker.tune({ channelId: "5.1" });
+    const f1 = await broker.tune({ channelId: "5.1" });
+    if (!c1.ok || !f1.ok) {
+      throw new Error("expected tunes to succeed");
+    }
+
+    let failStop = true;
+    driver.onStop = async () => {
+      if (failStop) {
+        throw new Error("cleanup still pending");
+      }
+    };
+
+    await broker.handleStreamExit(c1.session.leaseId, c1.session.generation);
+
+    // All viewer sessions become not_found immediately
+    expect(broker.getSession(c1.session.viewerToken)).toBeUndefined();
+    expect(broker.getSession(f1.session.viewerToken)).toBeUndefined();
+    expect(await broker.heartbeat(c1.session.viewerToken)).toEqual({
+      ok: false,
+      reason: "not_found",
+    });
+    expect(await broker.heartbeat(f1.session.viewerToken)).toEqual({
+      ok: false,
+      reason: "not_found",
+    });
+
+    // Empty stopPending cleanup lease remains reserved on tuner0
+    expect(broker.getSnapshot().leases).toEqual([
+      {
+        leaseId: c1.session.leaseId,
+        tunerId: "tuner0",
+        channelId: "5.1",
+        generation: "gen-1",
+        controllerViewerId: null,
+        viewerIds: [],
+        inGracePeriod: true,
+      },
+    ]);
+    expect(driver.stopCalls).toEqual([
+      {
+        leaseId: c1.session.leaseId,
+        tunerId: "tuner0",
+        generation: "gen-1",
+      },
+    ]);
+    expect(reportedErrors).toEqual([
+      { operation: "stop", leaseId: c1.session.leaseId, tunerId: "tuner0" },
+    ]);
+
+    // Same-channel tune skips stopPending lease without bypassing retry backoff
+    expect(await broker.tune({ channelId: "5.1" })).toEqual({
+      ok: false,
+      reason: "busy",
+    });
+    expect(driver.stopCalls).toHaveLength(1);
+    expect(driver.startCalls).toHaveLength(1);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+
+    // First scheduled stop retry fires after clamped 1000ms
+    await clock.advanceBy(999);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(1);
+
+    await clock.advanceBy(1);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(2);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+
+    // Once stop succeeds on next backed-off retry (2x = 2000ms), lease is deleted and tuner0 is reusable
+    failStop = false;
+    await clock.advanceBy(2_000);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(3);
+    expect(broker.getSnapshot().leases).toHaveLength(0);
+
+    const c2 = await broker.tune({ channelId: "7.1" });
+    expect(c2.ok).toBe(true);
+    if (c2.ok) {
+      expect(c2.session.tunerId).toBe("tuner0");
+      expect(c2.session.leaseId).not.toBe(c1.session.leaseId);
+      expect(c2.session.generation).toBe("gen-2");
+    }
+
+    broker.dispose();
+  });
+
+  it("backs off repeated failed stop retries exponentially up to 30s while keeping the tuner reserved", async () => {
+    const clock = new FakeClock();
+    const driver = new FakeStreamDriver();
+    const broker = new TunerBroker({
+      tunerIds: ["tuner0"],
+      driver,
+      clock,
+      idleGraceMs: 2_000,
+      stopRetryMs: 1_000,
+    });
+
+    const v1 = await broker.tune({ channelId: "5.1" });
+    if (!v1.ok) {
+      throw new Error("expected tune to succeed");
+    }
+    await broker.leave(v1.session.viewerToken);
+
+    let failStop = true;
+    driver.onStop = async () => {
+      if (failStop) {
+        throw new Error("driver stop failed");
+      }
+    };
+
+    // Initial grace stop fails at t=2s -> schedules 1st retry at +1s
+    await clock.advanceBy(2_000);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(1);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+
+    // 1st retry: not before 1s, fires at 1s -> schedules 2nd retry at +2s
+    await clock.advanceBy(999);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(1);
+
+    await clock.advanceBy(1);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(2);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+
+    // 2nd retry: does not fire at +1s or +1999ms, fires at +2s -> schedules 3rd retry at +4s
+    await clock.advanceBy(1_000);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(2);
+
+    await clock.advanceBy(999);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(2);
+
+    await clock.advanceBy(1);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(3);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+
+    // 3rd retry: does not fire at +2s or +3999ms, fires at +4s -> schedules 4th retry at +8s
+    await clock.advanceBy(2_000);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(3);
+
+    await clock.advanceBy(1_999);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(3);
+
+    await clock.advanceBy(1);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(4);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+
+    // 4th retry at +8s -> schedules 5th retry at +16s
+    await clock.advanceBy(7_999);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(4);
+
+    await clock.advanceBy(1);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(5);
+
+    // 5th retry at +16s -> schedules 6th retry capped at +30s
+    await clock.advanceBy(15_999);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(5);
+
+    await clock.advanceBy(1);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(6);
+
+    // 6th retry capped at +30s (not 32s)
+    await clock.advanceBy(29_999);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(6);
+
+    await clock.advanceBy(1);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(7);
+
+    // Lease remains reserved so tuner0 cannot be double-allocated
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+    expect(broker.getSnapshot().leases[0]?.leaseId).toBe(v1.session.leaseId);
+    expect(broker.getSnapshot().leases[0]?.inGracePeriod).toBe(true);
+
+    // Once driver.stop recovers, the next capped retry deletes the lease
+    failStop = false;
+    await clock.advanceBy(29_999);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(7);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+
+    await clock.advanceBy(1);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(8);
+    expect(broker.getSnapshot().leases).toHaveLength(0);
+
+    broker.dispose();
+  });
+
+  it("does not reclaim a stopPending lease or bypass its scheduled retry backoff on repeated tune requests", async () => {
+    const clock = new FakeClock();
+    const driver = new FakeStreamDriver();
+    const broker = new TunerBroker({
+      tunerIds: ["tuner0"],
+      driver,
+      clock,
+      idleGraceMs: 2_000,
+      stopRetryMs: 1_000,
+    });
+
+    const v1 = await broker.tune({ channelId: "5.1" });
+    if (!v1.ok) {
+      throw new Error("expected tune to succeed");
+    }
+    await broker.leave(v1.session.viewerToken);
+
+    let failStop = true;
+    driver.onStop = async () => {
+      if (failStop) {
+        throw new Error("driver stop failed");
+      }
+    };
+
+    // (1) Initial grace stop fails and schedules 1st retry at +1000ms
+    await clock.advanceBy(2_000);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(1);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+
+    // (2) Repeated tune requests for other channels must not invoke driver.stop or cancel retry
+    expect(await broker.tune({ channelId: "7.1" })).toEqual({ ok: false, reason: "busy" });
+    expect(await broker.tune({ channelId: "9.1" })).toEqual({ ok: false, reason: "busy" });
+    expect(driver.stopCalls).toHaveLength(1);
+    expect(driver.startCalls).toHaveLength(1);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+
+    await clock.advanceBy(500);
+    expect(await broker.tune({ channelId: "7.1" })).toEqual({ ok: false, reason: "busy" });
+    expect(driver.stopCalls).toHaveLength(1);
+
+    // (3) Scheduled 1st retry still fires at the expected +1000ms backoff time (500ms remaining)
+    await clock.advanceBy(499);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(1);
+
+    await clock.advanceBy(1);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(2);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+
+    // Repeated tune during 2nd backoff window (+2000ms) also does not bypass backoff
+    expect(await broker.tune({ channelId: "7.1" })).toEqual({ ok: false, reason: "busy" });
+    expect(driver.stopCalls).toHaveLength(2);
+
+    // Once driver.stop recovers, the scheduled 2nd retry (+2000ms) frees tuner0
+    failStop = false;
+    await clock.advanceBy(1_999);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(2);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+
+    await clock.advanceBy(1);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(3);
+    expect(broker.getSnapshot().leases).toHaveLength(0);
+
+    const v2 = await broker.tune({ channelId: "7.1" });
+    expect(v2.ok).toBe(true);
+    if (v2.ok) {
+      expect(v2.session.tunerId).toBe("tuner0");
+      expect(v2.session.channelId).toBe("7.1");
+    }
+
+    broker.dispose();
+  });
+
+  it("immediately releases a stopPending lease and frees the tuner on handleConfirmedStop without waiting for the retry timer", async () => {
+    const clock = new FakeClock();
+    const driver = new FakeStreamDriver();
+    const broker = new TunerBroker({
+      tunerIds: ["tuner0"],
+      driver,
+      clock,
+      idleGraceMs: 2_000,
+      stopRetryMs: 10_000,
+    });
+
+    const v1 = await broker.tune({ channelId: "5.1" });
+    if (!v1.ok) {
+      throw new Error("expected tune to succeed");
+    }
+    await broker.leave(v1.session.viewerToken);
+
+    driver.onStop = async () => {
+      throw new Error("driver stop failed");
+    };
+
+    // Initial grace stop fails at t=2s -> lease becomes stopPending with 10s retry backoff
+    await clock.advanceBy(2_000);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(1);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+    expect(await broker.tune({ channelId: "7.1" })).toEqual({ ok: false, reason: "busy" });
+
+    // Confirmed stop callback releases the lease immediately without advancing the timer
+    await broker.handleConfirmedStop(v1.session.leaseId, v1.session.generation);
+    expect(broker.getSnapshot().leases).toHaveLength(0);
+    expect(driver.stopCalls).toHaveLength(1);
+
+    // Tuner0 is immediately reusable without waiting for the 10s retry timer
+    const v2 = await broker.tune({ channelId: "7.1" });
+    expect(v2.ok).toBe(true);
+    if (v2.ok) {
+      expect(v2.session.tunerId).toBe("tuner0");
+      expect(v2.session.channelId).toBe("7.1");
+    }
+
+    // Advancing past the old retry window does not trigger a stale stop call
+    await clock.advanceBy(15_000);
+    await broker.sweepExpiredViewers();
+    expect(driver.stopCalls).toHaveLength(1);
+
+    broker.dispose();
+  });
+
+  it("treats handleConfirmedStop as a no-op for active, non-stopPending, mismatched-generation, or unknown leases", async () => {
+    const clock = new FakeClock();
+    const driver = new FakeStreamDriver();
+    const broker = new TunerBroker({
+      tunerIds: ["tuner0"],
+      driver,
+      clock,
+      idleGraceMs: 2_000,
+      stopRetryMs: 10_000,
+    });
+
+    const v1 = await broker.tune({ channelId: "5.1" });
+    if (!v1.ok) {
+      throw new Error("expected tune to succeed");
+    }
+
+    // Active lease with a viewer must not be removed
+    await broker.handleConfirmedStop(v1.session.leaseId, v1.session.generation);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+    expect(broker.getSession(v1.session.viewerToken)).toBeDefined();
+
+    // Idle lease still in grace period (not stopPending) must not be removed
+    await broker.leave(v1.session.viewerToken);
+    await broker.handleConfirmedStop(v1.session.leaseId, v1.session.generation);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+
+    // Trigger stop failure so lease becomes stopPending
+    driver.onStop = async () => {
+      throw new Error("driver stop failed");
+    };
+    await clock.advanceBy(2_000);
+    await broker.sweepExpiredViewers();
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+
+    // Mismatched generation or unknown leaseId must not remove the lease
+    await broker.handleConfirmedStop(v1.session.leaseId, "gen-other");
+    await broker.handleConfirmedStop("unknown-lease", v1.session.generation);
+    expect(broker.getSnapshot().leases).toHaveLength(1);
 
     broker.dispose();
   });

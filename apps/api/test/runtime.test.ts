@@ -81,4 +81,117 @@ describe("createRuntimeFromEnv", () => {
     expect(runtime.heartbeatIntervalMs).toBe(config.streamHeartbeatIntervalMs);
     await runtime.close();
   });
+
+  it("unions streamManager occupied tuners with HDHR busy tuners so broker skips manager-only stopping reservations", async () => {
+    const config = loadAppConfig({
+      HDHOMERUN_URL: "http://192.168.50.10",
+    });
+    const runtime = createRuntime(config);
+    runtime.broker.setTunerIds(["tuner0", "tuner1", "tuner2"]);
+
+    vi.spyOn(runtime.hdhrClient, "getStatus").mockResolvedValue([
+      {
+        resource: "tuner0",
+        busy: false,
+        channelNumber: null,
+        channelName: null,
+        signalStrengthPercent: null,
+        signalQualityPercent: null,
+        symbolQualityPercent: null,
+      },
+      {
+        resource: "tuner1",
+        busy: true,
+        channelNumber: "4.1",
+        channelName: "NBC",
+        signalStrengthPercent: 90,
+        signalQualityPercent: 90,
+        symbolQualityPercent: 100,
+      },
+      {
+        resource: "tuner2",
+        busy: false,
+        channelNumber: null,
+        channelName: null,
+        signalStrengthPercent: null,
+        signalQualityPercent: null,
+        symbolQualityPercent: null,
+      },
+    ]);
+
+    const managerWithStart = runtime.streamManager as typeof runtime.streamManager & {
+      getOccupiedTuners: () => string[];
+      start: (req: { leaseId: string; tunerId: string; channel: string }) => Promise<{
+        generationId: string;
+      }>;
+    };
+
+    const occupiedSpy = vi
+      .spyOn(managerWithStart, "getOccupiedTuners")
+      .mockReturnValue(["tuner0"]);
+    const startSpy = vi
+      .spyOn(managerWithStart, "start")
+      .mockImplementation(async (req) => ({
+        generationId: `gen-${req.tunerId}-0001`,
+      }));
+
+    const result = await runtime.broker.tune({ channelId: "2.1" });
+    expect(result.ok).toBe(true);
+    if (!result.ok) {
+      throw new Error("Expected tune to succeed on tuner2");
+    }
+    expect(result.session.tunerId).toBe("tuner2");
+    expect(occupiedSpy).toHaveBeenCalledTimes(1);
+    expect(startSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tunerId: "tuner2",
+        channel: "2.1",
+      }),
+    );
+
+    // When only manager-reserved (tuner0) and HDHR-busy (tuner1) remain, broker reports busy.
+    runtime.broker.setTunerIds(["tuner0", "tuner1"]);
+    const busyResult = await runtime.broker.tune({ channelId: "7.1" });
+    expect(busyResult).toEqual({ ok: false, reason: "busy" });
+
+    await runtime.close();
+  });
+
+  it("wires streamManager onConfirmedStop to broker.handleConfirmedStop", async () => {
+    const config = loadAppConfig({
+      HDHOMERUN_URL: "http://192.168.50.10",
+    });
+    const runtime = createRuntime(config);
+
+    const brokerWithConfirmedStop = runtime.broker as typeof runtime.broker & {
+      handleConfirmedStop: (leaseId: string, generationId: string) => Promise<void>;
+    };
+    const handleConfirmedStopSpy = vi
+      .spyOn(brokerWithConfirmedStop, "handleConfirmedStop")
+      .mockResolvedValue(undefined);
+
+    const onConfirmedStop = (
+      runtime.streamManager as unknown as {
+        onConfirmedStop?: (event: {
+          leaseId: string;
+          generationId: string;
+          tunerId: string;
+          channel: string;
+        }) => void | Promise<void>;
+      }
+    ).onConfirmedStop;
+
+    expect(typeof onConfirmedStop).toBe("function");
+    await onConfirmedStop?.({
+      leaseId: "lease-confirmed-1",
+      generationId: "gen-confirmed-1",
+      tunerId: "tuner0",
+      channel: "2.1",
+    });
+
+    expect(handleConfirmedStopSpy).toHaveBeenCalledTimes(1);
+    expect(handleConfirmedStopSpy).toHaveBeenCalledWith("lease-confirmed-1", "gen-confirmed-1");
+
+    await runtime.close();
+  });
 });

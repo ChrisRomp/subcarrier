@@ -101,6 +101,7 @@ class FakeChildProcess extends EventEmitter implements ChildProcessLike {
   signalCode: NodeJS.Signals | null = null;
   stderr = new PassThrough();
   signalsReceived: Array<NodeJS.Signals | number | undefined> = [];
+  forceKillReturnsFalse = false;
 
   constructor(pid: number) {
     super();
@@ -109,7 +110,7 @@ class FakeChildProcess extends EventEmitter implements ChildProcessLike {
 
   kill(signal?: NodeJS.Signals | number): boolean {
     this.signalsReceived.push(signal);
-    if (this.exitCode !== null || this.signalCode !== null) {
+    if (this.forceKillReturnsFalse || this.exitCode !== null || this.signalCode !== null) {
       return false;
     }
     this.killed = true;
@@ -222,6 +223,7 @@ function createIntegrationHarness() {
     fs,
     randomHex: () => `int000${randCounter++}`,
     onUnexpectedExit: (event) => brokerRef.current?.handleStreamExit(event.leaseId, event.generationId),
+    onConfirmedStop: (event) => brokerRef.current?.handleConfirmedStop(event.leaseId, event.generationId),
     spawn: (command, args, options) => {
       const child = new FakeChildProcess(nextPid++);
       const lastArg = args[args.length - 1] ?? "";
@@ -313,6 +315,46 @@ describe("TunerBroker + FfmpegStreamDriver + FfmpegHlsManager integration", () =
     expect(manager.status("lease-direct")).toBeNull();
 
     await manager.shutdown();
+  });
+
+  it("keeps a broker lease until a retried FFmpeg stop confirms process exit", async () => {
+    const { clock, fs, spawnCalls, manager, broker } = createIntegrationHarness();
+
+    const tunePromise = broker.tune({ channelId: "2.1" });
+    await flushMicrotasks();
+    fs.writeFixtureFiles(spawnCalls[0].generationDir);
+    await clock.advanceBy(100);
+    const tuned = await tunePromise;
+    expect(tuned.ok).toBe(true);
+    if (!tuned.ok) {
+      throw new Error("Expected initial tune to succeed");
+    }
+
+    const child = spawnCalls[0].child;
+    child.forceKillReturnsFalse = true;
+    await broker.leave(tuned.session.viewerToken);
+
+    // The first grace stop exhausts SIGTERM + SIGKILL without confirming exit.
+    await clock.advanceBy(8_000);
+    expect(manager.status(tuned.session.leaseId, tuned.session.generation)?.state).toBe(
+      "stopping",
+    );
+    expect(child.signalsReceived).toEqual(["SIGTERM", "SIGKILL"]);
+
+    // The broker's retry must call the manager again and wait for a real exit.
+    child.forceKillReturnsFalse = false;
+    await clock.advanceBy(5_000);
+    expect(child.signalsReceived).toEqual(["SIGTERM", "SIGKILL", "SIGKILL"]);
+
+    const replacementPromise = broker.tune({ channelId: "2.1" });
+    await flushMicrotasks();
+    expect(spawnCalls).toHaveLength(2);
+    fs.writeFixtureFiles(spawnCalls[1].generationDir);
+    await clock.advanceBy(100);
+    await expect(replacementPromise).resolves.toMatchObject({ ok: true });
+
+    await manager.shutdown();
+    broker.dispose();
   });
 
   it("handles start, same-channel follower join, controller retune on same explicit tuner, and idle stop", async () => {
@@ -459,6 +501,60 @@ describe("TunerBroker + FfmpegStreamDriver + FfmpegHlsManager integration", () =
     expect(nextTune.ok).toBe(true);
     if (nextTune.ok) {
       expect(nextTune.session.tunerId).toBe("tuner0");
+    }
+
+    broker.dispose();
+    await manager.shutdown();
+  });
+
+  it("releases a stopPending broker lease immediately when a lingering FFmpeg exit is confirmed without waiting for retry backoff", async () => {
+    const { clock, fs, spawnCalls, manager, broker } = createIntegrationHarness();
+    broker.setTunerIds(["tuner0"]);
+
+    const tunePromise = broker.tune({ channelId: "2.1" });
+    await flushMicrotasks();
+    fs.writeFixtureFiles(spawnCalls[0].generationDir);
+    await clock.advanceBy(100);
+    const tuned = await tunePromise;
+    expect(tuned.ok).toBe(true);
+    if (!tuned.ok) {
+      throw new Error("Expected initial tune to succeed");
+    }
+
+    const child = spawnCalls[0].child;
+    child.forceKillReturnsFalse = true;
+    await broker.leave(tuned.session.viewerToken);
+
+    // Grace stop times out (5s idleGrace + 2s stopGrace + 1s SIGKILL timeout), leaving lease stopPending.
+    await clock.advanceBy(8_000);
+    expect(manager.status(tuned.session.leaseId, tuned.session.generation)?.state).toBe(
+      "stopping",
+    );
+    expect(broker.getSnapshot().leases).toHaveLength(1);
+    expect(await broker.tune({ channelId: "4.1" })).toEqual({ ok: false, reason: "busy" });
+
+    // Late FFmpeg exit before broker's retry timer fires immediately releases the broker lease.
+    child.emitExit(null, "SIGKILL");
+    await flushMicrotasks();
+
+    expect(manager.status(tuned.session.leaseId, tuned.session.generation)?.state).toBe(
+      "stopped",
+    );
+    expect(manager.getOccupiedTuners()).toEqual([]);
+    expect(broker.getSnapshot().leases).toHaveLength(0);
+
+    // Tuner0 is immediately reusable without waiting for the 5s broker retry timer.
+    const nextTunePromise = broker.tune({ channelId: "4.1" });
+    await flushMicrotasks();
+    expect(spawnCalls).toHaveLength(2);
+    expect(spawnCalls[1].streamUrl).toBe("http://192.168.50.10:5004/tuner0/v4.1");
+    fs.writeFixtureFiles(spawnCalls[1].generationDir);
+    await clock.advanceBy(100);
+    const nextTune = await nextTunePromise;
+    expect(nextTune.ok).toBe(true);
+    if (nextTune.ok) {
+      expect(nextTune.session.tunerId).toBe("tuner0");
+      expect(nextTune.session.channelId).toBe("4.1");
     }
 
     broker.dispose();

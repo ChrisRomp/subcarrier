@@ -532,10 +532,16 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
       const leaseByTuner = new Map(
         brokerSnapshot.leases.map((lease) => [lease.tunerId, lease]),
       );
+      const managerOccupiedTuners = new Set<string>(
+        active.streamManager.getOccupiedTuners?.() ?? [],
+      );
 
       const tunerIdSet = new Set<string>(brokerSnapshot.tunerIds);
       for (const hw of hwStatuses) {
         tunerIdSet.add(hw.resource);
+      }
+      for (const tunerId of managerOccupiedTuners) {
+        tunerIdSet.add(tunerId);
       }
 
       const summary = {
@@ -579,6 +585,21 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
             signalStrengthPercent: hw.signalStrengthPercent,
             signalQualityPercent: hw.signalQualityPercent,
             symbolQualityPercent: hw.symbolQualityPercent,
+          };
+        }
+
+        if (managerOccupiedTuners.has(tunerId)) {
+          summary.external += 1;
+          return {
+            tunerId,
+            state: "external" as const,
+            channelId: null,
+            channelName: null,
+            viewerCount: 0,
+            quality: null,
+            signalStrengthPercent: hw?.signalStrengthPercent ?? null,
+            signalQualityPercent: hw?.signalQualityPercent ?? null,
+            symbolQualityPercent: hw?.symbolQualityPercent ?? null,
           };
         }
 

@@ -7,6 +7,9 @@ const serverConfigSchema = z.object({
 });
 
 const CHANNEL_NUMBER_RE = /^[0-9]+(?:\.[0-9]+)?$/;
+// Minimum headroom after STREAM_HEARTBEAT_INTERVAL_MS before STREAM_IDLE_TIMEOUT_MS:
+// 5s initial heartbeat timeout + 2s quick retry delay + 5s retry deadline + 1s safety margin.
+const MIN_HEARTBEAT_IDLE_HEADROOM_MS = 13_000;
 
 function createHttpOriginUrlSchema(fieldName: string) {
   return z
@@ -122,11 +125,11 @@ const appConfigSchema = serverConfigSchema
     FFMPEG_BIN: z.string().trim().min(1).default("ffmpeg"),
   })
   .superRefine((data, ctx) => {
-    if (data.STREAM_IDLE_TIMEOUT_MS <= data.STREAM_HEARTBEAT_INTERVAL_MS) {
+    if (data.STREAM_IDLE_TIMEOUT_MS < data.STREAM_HEARTBEAT_INTERVAL_MS + MIN_HEARTBEAT_IDLE_HEADROOM_MS) {
       ctx.addIssue({
         code: "custom",
         path: ["STREAM_IDLE_TIMEOUT_MS"],
-        message: "STREAM_IDLE_TIMEOUT_MS must be greater than STREAM_HEARTBEAT_INTERVAL_MS",
+        message: `STREAM_IDLE_TIMEOUT_MS must exceed STREAM_HEARTBEAT_INTERVAL_MS by at least ${MIN_HEARTBEAT_IDLE_HEADROOM_MS}ms`,
       });
     }
   });

@@ -37,7 +37,11 @@ export function formatApiError(
       }
       return "The TV tuner is currently unavailable. Check that your HDHomeRun is online and try again.";
     case 401:
+      return "Your viewing session ended. Select a channel to start watching again.";
     case 404:
+      if (code === "channel_not_found") {
+        return "That channel is no longer available. Select another channel.";
+      }
       return "Your viewing session ended. Select a channel to start watching again.";
     case 403:
       if (code === "csrf_rejected") {
@@ -194,14 +198,8 @@ export function createApiClient(fetchImpl: typeof fetch = fetch): ApiClient {
         };
       }
 
-      // Follower: create new session first; only leave the old session if the new tune succeeds.
-      const nextSession = await client.startWatch(targetChannelId);
-      try {
-        await client.leave(currentSession.leaseId, currentSession.token);
-      } catch {
-        // Best-effort cleanup of old follower lease
-      }
-      return nextSession;
+      // Follower: create new session; caller leaves the old session only after accepting the switch.
+      return client.startWatch(targetChannelId);
     },
   };
 

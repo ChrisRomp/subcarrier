@@ -99,6 +99,13 @@ export interface UnexpectedStreamExitEvent {
   signal: NodeJS.Signals | null;
 }
 
+export interface ConfirmedStreamStopEvent {
+  leaseId: string;
+  generationId: string;
+  tunerId: string;
+  channel: string;
+}
+
 export interface FfmpegHlsManagerOptions {
   tunerBaseUrl: string;
   ffmpegPath?: string;
@@ -115,6 +122,7 @@ export interface FfmpegHlsManagerOptions {
   logger?: StreamLogger;
   randomHex?: () => string;
   onUnexpectedExit?: (event: UnexpectedStreamExitEvent) => void | Promise<void>;
+  onConfirmedStop?: (event: ConfirmedStreamStopEvent) => void | Promise<void>;
 }
 
 export class StreamValidationError extends Error {
@@ -145,5 +153,15 @@ export class StreamReadinessError extends Error {
     super(message);
     this.name = "StreamReadinessError";
     this.stderrTail = stderrTail;
+  }
+}
+
+export class StreamStopError extends Error {
+  readonly pid: number | null;
+
+  constructor(message: string, pid: number | null = null) {
+    super(message);
+    this.name = "StreamStopError";
+    this.pid = pid;
   }
 }
