@@ -265,7 +265,7 @@ describe("GET /hls/:leaseId/:generationId/*", () => {
     app = createApp({ runtime: createRuntimeWithStream(activeStatus()) });
     const request = {
       method: "GET" as const,
-      url: "/hls/lease-unknown/gen-active-001/master.m3u8",
+      url: "/hls/lease-1/gen-active-001/720p/seg_99999.ts",
     };
 
     for (let attempt = 0; attempt < 600; attempt += 1) {
@@ -293,7 +293,7 @@ describe("GET /hls/:leaseId/:generationId/*", () => {
       runtime: createRuntimeWithStream(activeStatus()),
       trustProxy: "loopback",
     });
-    const url = "/hls/lease-unknown/gen-active-001/master.m3u8";
+    const url = "/hls/lease-1/gen-active-001/720p/seg_99999.ts";
 
     for (let attempt = 0; attempt < 600; attempt += 1) {
       const response = await app.inject({
@@ -324,7 +324,7 @@ describe("GET /hls/:leaseId/:generationId/*", () => {
 
   it("does not let forwarded headers bypass an HLS rate limit from an untrusted peer", async () => {
     app = createApp({ runtime: createRuntimeWithStream(activeStatus()) });
-    const url = "/hls/lease-unknown/gen-active-001/master.m3u8";
+    const url = "/hls/lease-1/gen-active-001/720p/seg_99999.ts";
 
     for (let attempt = 0; attempt < 600; attempt += 1) {
       const response = await app.inject({
@@ -343,6 +343,74 @@ describe("GET /hls/:leaseId/:generationId/*", () => {
       headers: { "x-forwarded-for": "198.51.100.11" },
     });
     expect(limited.statusCode).toBe(429);
+  }, 15_000);
+
+  it("rejects cross-site HLS requests before they consume the playback quota", async () => {
+    app = createApp({ runtime: createRuntimeWithStream(activeStatus()) });
+    const url = "/hls/lease-unknown/gen-active-001/master.m3u8";
+
+    const originOnly = await app.inject({
+      method: "GET",
+      url,
+      headers: {
+        host: "subcarrier.example.test",
+        origin: "https://attacker.example",
+      },
+    });
+    expect(originOnly.statusCode).toBe(403);
+
+    for (const method of ["GET", "HEAD"] as const) {
+      const encodedPrefix = await app.inject({
+        method,
+        url: "/%68ls/lease-unknown/gen-active-001/master.m3u8",
+        headers: {
+          host: "subcarrier.example.test",
+          origin: "https://attacker.example",
+          "sec-fetch-site": "cross-site",
+        },
+      });
+      expect(encodedPrefix.statusCode).toBe(403);
+    }
+
+    for (let attempt = 0; attempt < 600; attempt += 1) {
+      const response = await app.inject({
+        method: attempt % 2 === 0 ? "GET" : "HEAD",
+        url,
+      });
+      expect(response.statusCode).toBe(404);
+    }
+
+    const legitimate = await app.inject({
+      method: "GET",
+      url: "/hls/lease-1/gen-active-001/720p/seg_99999.ts",
+    });
+    expect(legitimate.statusCode).toBe(404);
+  }, 15_000);
+
+  it("keeps a private proxy client quota stable when an X-Forwarded-For prefix changes", async () => {
+    app = createApp({
+      runtime: createRuntimeWithStream(activeStatus()),
+      trustProxy: "loopback,uniquelocal",
+    });
+    const url = "/hls/lease-1/gen-active-001/720p/seg_99999.ts";
+
+    for (let attempt = 0; attempt < 600; attempt += 1) {
+      const response = await app.inject({
+        method: "GET",
+        url,
+        remoteAddress: "127.0.0.1",
+        headers: { "x-forwarded-for": "203.0.113.10, 192.168.1.20" },
+      });
+      expect(response.statusCode).toBe(404);
+    }
+
+    const sameClientNewPrefix = await app.inject({
+      method: "GET",
+      url,
+      remoteAddress: "127.0.0.1",
+      headers: { "x-forwarded-for": "203.0.113.11, 192.168.1.20" },
+    });
+    expect(sameClientNewPrefix.statusCode).toBe(429);
   }, 15_000);
 
   it("returns 404 for a directory matching .m3u8 extension without leaking paths", async () => {

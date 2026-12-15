@@ -3,6 +3,7 @@ import {
   createRuntime,
   createRuntimeFromEnv,
   parseTrustProxy,
+  scopeTrustProxyToImmediatePeer,
 } from "../src/runtime.js";
 import { loadAppConfig } from "../src/config.js";
 
@@ -20,6 +21,42 @@ describe("parseTrustProxy", () => {
     expect(parseTrustProxy("loopback")).toBe("loopback");
     expect(parseTrustProxy("loopback,uniquelocal")).toBe("loopback,uniquelocal");
     expect(parseTrustProxy("127.0.0.1,100.64.0.0/10")).toBe("127.0.0.1,100.64.0.0/10");
+  });
+
+  it("trusts configured peers only as the immediate proxy hop", () => {
+    const trust = scopeTrustProxyToImmediatePeer("loopback,uniquelocal");
+    expect(typeof trust).toBe("function");
+    if (typeof trust !== "function") {
+      throw new Error("Expected a trust predicate");
+    }
+
+    expect(trust("127.0.0.1", 0)).toBe(true);
+    expect(trust("192.168.1.10", 0)).toBe(true);
+    expect(trust("203.0.113.10", 0)).toBe(false);
+    expect(trust("192.168.1.10", 1)).toBe(false);
+    expect(trust("203.0.113.10", 1)).toBe(false);
+  });
+
+  it("limits custom trust predicates to the immediate hop", () => {
+    const trust = scopeTrustProxyToImmediatePeer(() => true);
+    expect(typeof trust).toBe("function");
+    if (typeof trust !== "function") {
+      throw new Error("Expected a trust predicate");
+    }
+
+    expect(trust("203.0.113.10", 0)).toBe(true);
+    expect(trust("203.0.113.11", 1)).toBe(false);
+  });
+
+  it("limits TRUST_PROXY=true to the immediate hop", () => {
+    const trust = scopeTrustProxyToImmediatePeer(true);
+    expect(typeof trust).toBe("function");
+    if (typeof trust !== "function") {
+      throw new Error("Expected a trust predicate");
+    }
+
+    expect(trust("203.0.113.10", 0)).toBe(true);
+    expect(trust("203.0.113.11", 1)).toBe(false);
   });
 
   it("rejects numeric hop counts with a clear error", () => {

@@ -160,6 +160,7 @@ describe("createHlsPlayerAdapter", () => {
       attachMedia: vi.fn(),
       loadSource: vi.fn(),
       startLoad: vi.fn(),
+      stopLoad: vi.fn(),
       recoverMediaError: vi.fn(),
       on: vi.fn((event: string, cb: (...args: unknown[]) => void) => {
         handlers.set(event, cb);
@@ -336,6 +337,99 @@ describe("createHlsPlayerAdapter", () => {
     // Events after stop must not invoke onError
     video.emit("error");
     expect(onError).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for Retry-After and stops hls.js loading after a nonfatal 429", async () => {
+    vi.useFakeTimers();
+    const { fakeHls, handlers, setLiveSyncPosition } = createFakeHls();
+    const video = createFakeVideo();
+    const adapter = createHlsPlayerAdapter({
+      isHlsSupported: () => true,
+      createHls: () => fakeHls,
+      manifestParsedEvent: "hlsManifestParsed",
+      errorEvent: "hlsError",
+      networkErrorType: "networkError",
+      mediaErrorType: "mediaError",
+      maxNetworkRecoveryAttempts: 2,
+    });
+
+    try {
+      adapter.attach(video, { onAutoplayBlocked: vi.fn(), onError: vi.fn() });
+      await adapter.load("/hls/l1/gen-1/master.m3u8", "720p");
+      setLiveSyncPosition(120.5);
+
+      handlers.get("hlsError")!("hlsError", {
+        fatal: false,
+        type: "networkError",
+        details: "fragLoadError",
+        response: { code: 429 },
+        networkDetails: {
+          getResponseHeader: (name: string) =>
+            name.toLowerCase() === "retry-after" ? "2" : null,
+        },
+      });
+
+      expect(fakeHls.stopLoad).toHaveBeenCalledTimes(1);
+      expect(fakeHls.startLoad).not.toHaveBeenCalled();
+      await adapter.jumpToLive();
+      expect(fakeHls.startLoad).not.toHaveBeenCalled();
+      expect(video.currentTime).toBe(0);
+
+      handlers.get("hlsError")!("hlsError", {
+        fatal: false,
+        type: "networkError",
+        details: "levelLoadError",
+        response: { code: 429 },
+      });
+      expect(fakeHls.stopLoad).toHaveBeenCalledTimes(2);
+      expect(fakeHls.startLoad).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1_999);
+      expect(fakeHls.startLoad).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fakeHls.startLoad).toHaveBeenCalledTimes(1);
+    } finally {
+      adapter.destroy();
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels a pending 429 recovery when playback stops", async () => {
+    vi.useFakeTimers();
+    const { fakeHls, handlers } = createFakeHls();
+    const video = createFakeVideo();
+    const adapter = createHlsPlayerAdapter({
+      isHlsSupported: () => true,
+      createHls: () => fakeHls,
+      manifestParsedEvent: "hlsManifestParsed",
+      errorEvent: "hlsError",
+      networkErrorType: "networkError",
+    });
+
+    try {
+      adapter.attach(video, { onAutoplayBlocked: vi.fn(), onError: vi.fn() });
+      await adapter.load("/hls/l1/gen-1/master.m3u8", "720p");
+
+      handlers.get("hlsError")!("hlsError", {
+        fatal: true,
+        type: "networkError",
+        details: "manifestLoadError",
+        response: { code: 429 },
+        networkDetails: {
+          headers: {
+            get: (name: string) => (name.toLowerCase() === "retry-after" ? "3" : null),
+          },
+        },
+      });
+
+      adapter.stop();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(fakeHls.loadSource).toHaveBeenCalledTimes(1);
+      expect(fakeHls.startLoad).not.toHaveBeenCalled();
+    } finally {
+      adapter.destroy();
+      vi.useRealTimers();
+    }
   });
 
   it("performs bounded hls.js network and media recovery before invoking onError", async () => {

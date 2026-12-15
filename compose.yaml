@@ -11,6 +11,7 @@ services:
       HDHR_TRANSCODE_PROFILE: "${HDHR_TRANSCODE_PROFILE:-none}"
       FAVORITE_CHANNELS: "${FAVORITE_CHANNELS:-}"
       DEFAULT_CHANNEL_FILTER: "${DEFAULT_CHANNEL_FILTER:-favorites}"
+      # Trust matching addresses as the immediate proxy peer only; XFF client hops are not trusted.
       TRUST_PROXY: "${TRUST_PROXY:-loopback,uniquelocal}"
     ports:
       - "${SUBCARRIER_HOST_BIND:-127.0.0.1}:${SUBCARRIER_HOST_PORT:-8080}:8080"

@@ -1,3 +1,4 @@
+import proxyAddr from "@fastify/proxy-addr";
 import { loadAppConfig, type AppConfig, type DefaultChannelFilter } from "./config.js";
 import { createCatalogService, type CatalogService } from "./hdhr/catalog.js";
 import { createHdhrClient, type HdhrClient } from "./hdhr/client.js";
@@ -22,7 +23,29 @@ import {
   type StreamStatus,
 } from "./streaming/index.js";
 
-export type TrustProxyConfig = boolean | string | string[];
+export type TrustProxyConfig =
+  | boolean
+  | string
+  | string[]
+  | ((address: string, hop: number) => boolean);
+
+export function scopeTrustProxyToImmediatePeer(config: TrustProxyConfig): TrustProxyConfig {
+  if (config === false) {
+    return false;
+  }
+  if (typeof config === "function") {
+    return (address, hop) => hop === 0 && config(address, 0);
+  }
+  if (config === true) {
+    return (_address, hop) => hop === 0;
+  }
+
+  const addresses = (Array.isArray(config) ? config : config.split(","))
+    .map((address) => address.trim())
+    .filter((address) => address.length > 0);
+  const matchesImmediatePeer = proxyAddr.compile(addresses);
+  return (address, hop) => hop === 0 && matchesImmediatePeer(address, 0);
+}
 
 export interface HdhrStatusClient {
   getStatus(): Promise<HdhrTunerStatus[]>;

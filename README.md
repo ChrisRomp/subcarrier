@@ -59,7 +59,7 @@ TRUST_PROXY=loopback,uniquelocal
 - `FAVORITE_CHANNELS`: optional; default empty. The app automatically imports favorites marked in the HDHomeRun lineup (`Favorite: 1`). This setting adds other channel numbers to that favorite set. The UI sorts favorites numerically; this variable does not establish custom ordering.
 - `DEFAULT_CHANNEL_FILTER`: optional; default `favorites`. Controls which channel list filter tab is selected when opening the web UI (`favorites` or `all`).
 - `SUBCARRIER_HOST_BIND` / `SUBCARRIER_HOST_PORT`: optional Compose-only values; defaults `127.0.0.1` / `8080`.
-- `TRUST_PROXY`: optional; app-process default `false`, Compose default `loopback,uniquelocal`. Set it only to the reverse-proxy peers/CIDRs that may supply forwarded host/protocol headers. Numeric hop counts are intentionally rejected because Fastify 5 does not apply them consistently to forwarded host/protocol headers.
+- `TRUST_PROXY`: optional; app-process default `false`, Compose default `loopback,uniquelocal`. Set it only to the reverse-proxy peers/CIDRs that may supply forwarded host/protocol headers. Subcarrier trusts a matching address only as the immediate socket peer; forwarded client addresses are never treated as another trusted proxy hop. Keep the host port on loopback unless a firewall or reverse proxy isolates direct backend access. Numeric hop counts are intentionally rejected because Fastify 5 does not apply them consistently to forwarded host/protocol headers.
 
 The other runtime settings are optional and normally keep their defaults:
 

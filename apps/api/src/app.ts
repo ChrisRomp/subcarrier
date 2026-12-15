@@ -10,7 +10,11 @@ import Fastify, {
   type FastifyRequest,
 } from "fastify";
 import { z } from "zod";
-import type { AppRuntime, TrustProxyConfig } from "./runtime.js";
+import {
+  scopeTrustProxyToImmediatePeer,
+  type AppRuntime,
+  type TrustProxyConfig,
+} from "./runtime.js";
 import {
   HDHR_TRANSCODE_PROFILES,
   type ViewerSession,
@@ -294,6 +298,35 @@ function isSameOriginUrl(
   return originHost === requestHost;
 }
 
+function rejectCrossSiteRequest(
+  request: FastifyRequest,
+  reply: FastifyReply,
+): FastifyReply | null {
+  const secFetchSite = request.headers["sec-fetch-site"];
+  if (typeof secFetchSite === "string") {
+    const site = secFetchSite.toLowerCase();
+    if (site !== "same-origin" && site !== "none") {
+      return sendError(reply, 403, "csrf_rejected", "Cross-site request rejected");
+    }
+  }
+
+  const origin = request.headers.origin;
+  const referer = request.headers.referer;
+  if (typeof origin === "string" || typeof referer === "string") {
+    const expectedHost = request.host.trim();
+    if (!expectedHost) {
+      return sendError(reply, 403, "csrf_rejected", "Missing Host header");
+    }
+    const expectedProtocol = `${request.protocol.toLowerCase()}:`;
+    const source = typeof origin === "string" ? origin : referer!;
+    if (!isSameOriginUrl(source, expectedProtocol, expectedHost)) {
+      return sendError(reply, 403, "csrf_rejected", "Cross-origin request rejected");
+    }
+  }
+
+  return null;
+}
+
 function validateHlsRelativePath(rawWildcard: string, rawUrl: string): string | null {
   // Reject encoded traversal or backslash attempts in raw URL before normalization.
   const lowerUrl = rawUrl.split("?", 1)[0]?.toLowerCase() ?? "";
@@ -334,6 +367,40 @@ function validateHlsRelativePath(rawWildcard: string, rawUrl: string): string | 
   return segments.join("/");
 }
 
+function parseHlsRequestPath(request: FastifyRequest):
+  | { ok: true; leaseId: string; generationId: string; safeRelativePath: string }
+  | { ok: false; statusCode: number; code: string; message: string } {
+  const params = request.params as {
+    leaseId?: string;
+    generationId?: string;
+    "*"?: string;
+  };
+  const leaseId = params.leaseId ?? "";
+  const generationId = params.generationId ?? "";
+  const wildcard = params["*"] ?? "";
+
+  if (!LEASE_ID_PARAM_RE.test(leaseId) || !GENERATION_ID_PARAM_RE.test(generationId)) {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: "invalid_path",
+      message: "Invalid HLS path parameters",
+    };
+  }
+
+  const safeRelativePath = validateHlsRelativePath(wildcard, request.url);
+  if (!safeRelativePath) {
+    return {
+      ok: false,
+      statusCode: 400,
+      code: "invalid_path",
+      message: "Invalid HLS file path",
+    };
+  }
+
+  return { ok: true, leaseId, generationId, safeRelativePath };
+}
+
 export function resolveWebRoot(moduleUrl: string = import.meta.url): string {
   const moduleDir = path.dirname(fileURLToPath(moduleUrl));
   return path.resolve(moduleDir, "../../web/dist");
@@ -341,7 +408,7 @@ export function resolveWebRoot(moduleUrl: string = import.meta.url): string {
 
 export function createApp(options: CreateAppOptions = {}): FastifyInstance {
   const runtime = options.runtime ?? null;
-  const trustProxy = options.trustProxy ?? false;
+  const trustProxy = scopeTrustProxyToImmediatePeer(options.trustProxy ?? false);
   const enableLogger = options.logger ?? process.env.NODE_ENV === "production";
 
   const app = Fastify({
@@ -397,17 +464,48 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
     return sendError(reply, 500, "internal_error", "Internal server error");
   });
 
-  // CSRF & JSON Content-Type protection for mutating /api/* routes.
+  // Reject cross-site browser reads and require a live capability before HLS
+  // requests reach the quota. Headerless native/CLI clients remain supported,
+  // but made-up paths cannot consume the playback bucket.
   app.addHook("onRequest", async (request, reply) => {
     const method = request.method.toUpperCase();
-    if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
-      return;
-    }
-    if (!request.url.startsWith("/api/")) {
+    const pathname = request.url.split("?", 1)[0] ?? "";
+    const isHlsRead =
+      (method === "GET" || method === "HEAD") &&
+      request.routeOptions.url === "/hls/:leaseId/:generationId/*";
+    if (isHlsRead) {
+      const crossSiteRejection = rejectCrossSiteRequest(request, reply);
+      if (crossSiteRejection) {
+        return crossSiteRejection;
+      }
+
+      const parsed = parseHlsRequestPath(request);
+      if (!parsed.ok) {
+        return sendError(reply, parsed.statusCode, parsed.code, parsed.message);
+      }
+
+      const active = requireRuntime(runtime, reply);
+      if (!active) {
+        return;
+      }
+      const streamStatus = active.streamManager.status(parsed.leaseId, parsed.generationId);
+      if (
+        !streamStatus ||
+        streamStatus.leaseId !== parsed.leaseId ||
+        streamStatus.generationId !== parsed.generationId
+      ) {
+        return sendError(reply, 404, "not_found", "Active HLS generation not found");
+      }
       return;
     }
 
-    const pathname = request.url.split("?", 1)[0] ?? "";
+    if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
+      return;
+    }
+    if (!pathname.startsWith("/api/")) {
+      return;
+    }
+
     const contentType = request.headers["content-type"];
     const allowEmptyBody =
       EMPTIBLE_JSON_ROUTE_RE.test(pathname) &&
@@ -423,24 +521,7 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
       );
     }
 
-    const secFetchSite = request.headers["sec-fetch-site"];
-    if (typeof secFetchSite === "string" && secFetchSite.toLowerCase() === "cross-site") {
-      return sendError(reply, 403, "csrf_rejected", "Cross-site request rejected");
-    }
-
-    const origin = request.headers.origin;
-    const referer = request.headers.referer;
-    if (typeof origin === "string" || typeof referer === "string") {
-      const expectedHost = request.host.trim();
-      if (!expectedHost) {
-        return sendError(reply, 403, "csrf_rejected", "Missing Host header");
-      }
-      const expectedProtocol = `${request.protocol.toLowerCase()}:`;
-      const source = typeof origin === "string" ? origin : referer!;
-      if (!isSameOriginUrl(source, expectedProtocol, expectedHost)) {
-        return sendError(reply, 403, "csrf_rejected", "Cross-origin request rejected");
-      }
-    }
+    return rejectCrossSiteRequest(request, reply);
   });
 
   app.get("/api/health", async () =>
@@ -826,23 +907,11 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
       return;
     }
 
-    const params = request.params as {
-      leaseId?: string;
-      generationId?: string;
-      "*"?: string;
-    };
-    const leaseId = params.leaseId ?? "";
-    const generationId = params.generationId ?? "";
-    const wildcard = params["*"] ?? "";
-
-    if (!LEASE_ID_PARAM_RE.test(leaseId) || !GENERATION_ID_PARAM_RE.test(generationId)) {
-      return sendError(reply, 400, "invalid_path", "Invalid HLS path parameters");
+    const parsed = parseHlsRequestPath(request);
+    if (!parsed.ok) {
+      return sendError(reply, parsed.statusCode, parsed.code, parsed.message);
     }
-
-    const safeRelativePath = validateHlsRelativePath(wildcard, request.url);
-    if (!safeRelativePath) {
-      return sendError(reply, 400, "invalid_path", "Invalid HLS file path");
-    }
+    const { leaseId, generationId, safeRelativePath } = parsed;
 
     const streamStatus = active.streamManager.status(leaseId, generationId);
     if (
