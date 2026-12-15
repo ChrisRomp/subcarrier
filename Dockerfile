@@ -12,6 +12,13 @@ RUN npm run build && npm prune --omit=dev
 
 FROM node:22-bookworm-slim AS runtime
 
+ARG APP_VERSION=0.1.0
+LABEL org.opencontainers.image.title="Subcarrier" \
+      org.opencontainers.image.description="Self-hosted web player for live TV from an HDHomeRun tuner" \
+      org.opencontainers.image.version="${APP_VERSION}" \
+      org.opencontainers.image.source="https://github.com/ChrisRomp/subcarrier" \
+      org.opencontainers.image.licenses="MIT"
+
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=8080
