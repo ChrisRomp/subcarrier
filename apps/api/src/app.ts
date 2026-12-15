@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { open, realpath, type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import rateLimit from "@fastify/rate-limit";
 import fastifyStatic from "@fastify/static";
 import Fastify, {
   type FastifyInstance,
@@ -376,6 +377,14 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
     }
     if (statusCode === 415) {
       return sendError(reply, 415, "unsupported_media_type", "Unsupported media type");
+    }
+    if (statusCode === 429) {
+      return sendError(
+        reply,
+        429,
+        "rate_limited",
+        "Too many HLS asset requests. Try again shortly.",
+      );
     }
     if (statusCode === 400) {
       return sendError(reply, 400, "invalid_request", "Invalid request");
@@ -798,7 +807,20 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
   // are unguessable and never exposed in /api/tuners or other enumeration APIs.
   // Separate HLS auth headers/cookies are intentionally omitted in v1 to keep
   // hls.js and native HLS playback simple.
-  app.get("/hls/:leaseId/:generationId/*", async (request, reply) => {
+  void app.register(async (hlsApp) => {
+    await hlsApp.register(rateLimit, {
+      global: false,
+    });
+
+    hlsApp.get(
+      "/hls/:leaseId/:generationId/*",
+      {
+        onRequest: hlsApp.rateLimit({
+          max: 600,
+          timeWindow: "1 minute",
+        }),
+      },
+      async (request, reply) => {
     const active = requireRuntime(runtime, reply);
     if (!active) {
       return;
@@ -888,6 +910,8 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
       await handle.close().catch(() => {});
       return sendError(reply, 500, "internal_error", "Internal server error");
     }
+      },
+    );
   });
 
   const webRoot = options.webRoot ?? resolveWebRoot();

@@ -261,6 +261,90 @@ describe("GET /hls/:leaseId/:generationId/*", () => {
     }
   });
 
+  it("rate-limits repeated HLS requests from the same client", async () => {
+    app = createApp({ runtime: createRuntimeWithStream(activeStatus()) });
+    const request = {
+      method: "GET" as const,
+      url: "/hls/lease-unknown/gen-active-001/master.m3u8",
+    };
+
+    for (let attempt = 0; attempt < 600; attempt += 1) {
+      const response = await app.inject(request);
+      expect(response.statusCode).toBe(404);
+    }
+
+    const limitedHead = await app.inject({ ...request, method: "HEAD" });
+    expect(limitedHead.statusCode).toBe(429);
+    expect(limitedHead.headers["retry-after"]).toBeDefined();
+
+    const limited = await app.inject(request);
+    expect(limited.statusCode).toBe(429);
+    expect(limited.json()).toEqual({
+      error: {
+        code: "rate_limited",
+        message: "Too many HLS asset requests. Try again shortly.",
+      },
+    });
+    expect(limited.headers["retry-after"]).toBeDefined();
+  }, 15_000);
+
+  it("keeps HLS rate-limit buckets separate for clients behind a trusted proxy", async () => {
+    app = createApp({
+      runtime: createRuntimeWithStream(activeStatus()),
+      trustProxy: "loopback",
+    });
+    const url = "/hls/lease-unknown/gen-active-001/master.m3u8";
+
+    for (let attempt = 0; attempt < 600; attempt += 1) {
+      const response = await app.inject({
+        method: "GET",
+        url,
+        remoteAddress: "127.0.0.1",
+        headers: { "x-forwarded-for": "203.0.113.10" },
+      });
+      expect(response.statusCode).toBe(404);
+    }
+
+    const firstClientLimited = await app.inject({
+      method: "GET",
+      url,
+      remoteAddress: "127.0.0.1",
+      headers: { "x-forwarded-for": "203.0.113.10" },
+    });
+    expect(firstClientLimited.statusCode).toBe(429);
+
+    const secondClient = await app.inject({
+      method: "GET",
+      url,
+      remoteAddress: "127.0.0.1",
+      headers: { "x-forwarded-for": "203.0.113.11" },
+    });
+    expect(secondClient.statusCode).toBe(404);
+  }, 15_000);
+
+  it("does not let forwarded headers bypass an HLS rate limit from an untrusted peer", async () => {
+    app = createApp({ runtime: createRuntimeWithStream(activeStatus()) });
+    const url = "/hls/lease-unknown/gen-active-001/master.m3u8";
+
+    for (let attempt = 0; attempt < 600; attempt += 1) {
+      const response = await app.inject({
+        method: "GET",
+        url,
+        remoteAddress: "203.0.113.20",
+        headers: { "x-forwarded-for": "198.51.100.10" },
+      });
+      expect(response.statusCode).toBe(404);
+    }
+
+    const limited = await app.inject({
+      method: "GET",
+      url,
+      remoteAddress: "203.0.113.20",
+      headers: { "x-forwarded-for": "198.51.100.11" },
+    });
+    expect(limited.statusCode).toBe(429);
+  }, 15_000);
+
   it("returns 404 for a directory matching .m3u8 extension without leaking paths", async () => {
     await mkdir(path.join(generationDir, "dir.m3u8"), { recursive: true });
     app = createApp({ runtime: createRuntimeWithStream(activeStatus()) });
