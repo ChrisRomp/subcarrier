@@ -8,10 +8,12 @@ import {
   StreamConflictError,
   StreamReadinessError,
   StreamStopError,
+  TranscodeUnavailableError,
   buildFfmpegHlsArgs,
   type ChildProcessLike,
   type Clock,
   type FsHelpers,
+  type ResolvedTranscodeProfile,
   type SpawnOptionsLike,
   type StreamLogger,
   type TimerHandle,
@@ -233,6 +235,8 @@ function createHarness(overrides?: {
   onUnexpectedExit?: (event: UnexpectedStreamExitEvent) => void | Promise<void>;
   onConfirmedStop?: (event: ConfirmedStreamStopEvent) => void | Promise<void>;
   cleanupGraceMs?: number;
+  transcodeProfile?: ResolvedTranscodeProfile;
+  resolveTranscodeProfile?: () => Promise<ResolvedTranscodeProfile>;
 }) {
   const clock = new FakeClock();
   const fs = new MemoryFs();
@@ -266,6 +270,8 @@ function createHarness(overrides?: {
     logger,
     onUnexpectedExit: overrides?.onUnexpectedExit,
     onConfirmedStop: overrides?.onConfirmedStop,
+    transcodeProfile: overrides?.transcodeProfile,
+    resolveTranscodeProfile: overrides?.resolveTranscodeProfile,
     randomHex: () => `abcd000${randCounter++}`,
     spawn: (command, args, options) => {
       const child = new FakeChildProcess(nextPid++);
@@ -2891,6 +2897,226 @@ describe("FfmpegHlsManager", () => {
     // Cleanup timer still runs normally.
     await clock.advanceBy(10_000);
     expect(fs.removed).toContain(call0.generationDir);
+
+    await manager.shutdown();
+  });
+
+  it("spawns FFmpeg with h264_vaapi args when initialized with a ready vaapi profile and reports it via getTranscodeProfile()", async () => {
+    const vaapiProfile: ResolvedTranscodeProfile = {
+      requested: "vaapi",
+      active: "vaapi",
+      fallbackPolicy: "fail",
+      fallbackActive: false,
+      ready: true,
+      devicePath: "/dev/dri/renderD128",
+      vaapi: { lowPower: true, rateControl: "vbr" },
+    };
+    const { clock, fs, spawnCalls, manager } = createHarness({
+      transcodeProfile: vaapiProfile,
+    });
+
+    expect(manager.getTranscodeProfile()).toEqual(vaapiProfile);
+
+    const startPromise = manager.start({
+      leaseId: "lease-vaapi",
+      tunerId: "tuner0",
+      channel: "2.1",
+      variants: ["720p"],
+    });
+    await flushMicrotasks();
+
+    expect(spawnCalls).toHaveLength(1);
+    expect(spawnCalls[0]!.args).toContain("h264_vaapi");
+    expect(spawnCalls[0]!.args).toContain("vaapi=va:/dev/dri/renderD128");
+    expect(spawnCalls[0]!.args).not.toContain("libx264");
+
+    fs.writeFixtureFiles(spawnCalls[0]!.generationDir);
+    await clock.advanceBy(100);
+    const status = await startPromise;
+    expect(status.state).toBe("running");
+
+    await manager.shutdown();
+  });
+
+  it("rejects immediately with TranscodeUnavailableError without spawning or creating directories when profile.ready is false", async () => {
+    const unreadyProfile: ResolvedTranscodeProfile = {
+      requested: "vaapi",
+      active: "vaapi",
+      fallbackPolicy: "fail",
+      fallbackActive: false,
+      ready: false,
+      devicePath: "/dev/dri/renderD128",
+      reason: "device_unavailable",
+      diagnostic: "missing render node",
+    };
+    const { fs, spawnCalls, manager } = createHarness({
+      transcodeProfile: unreadyProfile,
+    });
+
+    await expect(
+      manager.start({
+        leaseId: "lease-unready",
+        tunerId: "tuner0",
+        channel: "2.1",
+      }),
+    ).rejects.toThrow(TranscodeUnavailableError);
+
+    expect(spawnCalls).toHaveLength(0);
+    expect(fs.dirs.size).toBe(0);
+
+    await manager.shutdown();
+  });
+
+  it("retries once with CPU fallback when hardware FFmpeg exits before readiness and fallbackPolicy is cpu", async () => {
+    const vaapiFallbackProfile: ResolvedTranscodeProfile = {
+      requested: "auto",
+      active: "vaapi",
+      fallbackPolicy: "cpu",
+      fallbackActive: false,
+      ready: true,
+      devicePath: "/dev/dri/renderD128",
+      vaapi: { lowPower: false, rateControl: "vbr" },
+    };
+    const { clock, fs, spawnCalls, logs, manager } = createHarness({
+      transcodeProfile: vaapiFallbackProfile,
+    });
+
+    const startPromise = manager.start({
+      leaseId: "lease-hw-fallback",
+      tunerId: "tuner0",
+      channel: "5.1",
+      variants: ["720p"],
+    });
+    await flushMicrotasks();
+
+    // First attempt is VA-API and crashes before readiness.
+    expect(spawnCalls).toHaveLength(1);
+    const firstCall = spawnCalls[0]!;
+    expect(firstCall.args).toContain("h264_vaapi");
+    firstCall.child.stderr.write("VA-API encode failed on http://192.168.77.42:5004/tuner0/v5.1\n");
+    firstCall.child.emitExit(1, null);
+    await flushMicrotasks();
+
+    // Failed HW generation dir was cleaned up and a single CPU retry was spawned.
+    expect(fs.removed).toContain(firstCall.generationDir);
+    expect(spawnCalls).toHaveLength(2);
+    const retryCall = spawnCalls[1]!;
+    expect(retryCall.args).toContain("libx264");
+    expect(retryCall.args).not.toContain("h264_vaapi");
+    expect(retryCall.generationDir).not.toBe(firstCall.generationDir);
+
+    // Warning logged with sensitive stream URL redacted.
+    const warnLog = logs.find(
+      (entry) => entry.level === "warn" && entry.message.includes("cpu fallback"),
+    );
+    expect(warnLog).toBeDefined();
+    expect(JSON.stringify(warnLog)).not.toContain("192.168.77.42");
+
+    // CPU retry becomes ready -> start resolves cleanly.
+    fs.writeFixtureFiles(retryCall.generationDir);
+    await clock.advanceBy(100);
+    const status = await startPromise;
+    expect(status.state).toBe("running");
+    expect(status.generationDir).toBe(retryCall.generationDir);
+
+    await manager.shutdown();
+  });
+
+  it("does NOT retry with CPU when hardware FFmpeg exits before readiness and fallbackPolicy is fail", async () => {
+    const strictVaapiProfile: ResolvedTranscodeProfile = {
+      requested: "vaapi",
+      active: "vaapi",
+      fallbackPolicy: "fail",
+      fallbackActive: false,
+      ready: true,
+      devicePath: "/dev/dri/renderD128",
+      vaapi: { lowPower: false, rateControl: "vbr" },
+    };
+    const { fs, spawnCalls, manager } = createHarness({
+      transcodeProfile: strictVaapiProfile,
+    });
+
+    const startPromise = manager.start({
+      leaseId: "lease-strict-fail",
+      tunerId: "tuner0",
+      channel: "5.1",
+      variants: ["720p"],
+    });
+    const rejection = expect(startPromise).rejects.toThrow(StreamReadinessError);
+    await flushMicrotasks();
+
+    expect(spawnCalls).toHaveLength(1);
+    const firstCall = spawnCalls[0]!;
+    expect(firstCall.args).toContain("h264_vaapi");
+    firstCall.child.emitExit(1, null);
+    await rejection;
+
+    expect(spawnCalls).toHaveLength(1);
+    expect(fs.removed).toContain(firstCall.generationDir);
+
+    await manager.shutdown();
+  });
+
+  it("caches a single-flight resolveTranscodeProfile() probe across concurrent start() calls", async () => {
+    let probeCalls = 0;
+    let resolveProbe!: (profile: ResolvedTranscodeProfile) => void;
+    const probePromise = new Promise<ResolvedTranscodeProfile>((resolve) => {
+      resolveProbe = resolve;
+    });
+
+    const { clock, fs, spawnCalls, manager } = createHarness({
+      resolveTranscodeProfile: () => {
+        probeCalls += 1;
+        return probePromise;
+      },
+    });
+
+    expect(manager.getTranscodeProfile()).toBeNull();
+
+    const start0 = manager.start({
+      leaseId: "lease-a",
+      tunerId: "tuner0",
+      channel: "2.1",
+      variants: ["720p"],
+    });
+    const start1 = manager.start({
+      leaseId: "lease-b",
+      tunerId: "tuner1",
+      channel: "4.1",
+      variants: ["720p"],
+    });
+    await flushMicrotasks();
+
+    expect(probeCalls).toBe(1);
+    expect(spawnCalls).toHaveLength(0);
+
+    const resolvedProfile: ResolvedTranscodeProfile = {
+      requested: "auto",
+      active: "nvenc",
+      fallbackPolicy: "cpu",
+      fallbackActive: false,
+      ready: true,
+    };
+    resolveProbe(resolvedProfile);
+    await flushMicrotasks();
+
+    expect(probeCalls).toBe(1);
+    expect(manager.getTranscodeProfile()).toEqual(resolvedProfile);
+    expect(spawnCalls).toHaveLength(2);
+    expect(spawnCalls[0]!.args).toContain("h264_nvenc");
+    expect(spawnCalls[1]!.args).toContain("h264_nvenc");
+
+    fs.writeFixtureFiles(spawnCalls[0]!.generationDir);
+    fs.writeFixtureFiles(spawnCalls[1]!.generationDir);
+    await clock.advanceBy(100);
+
+    const [status0, status1] = await Promise.all([start0, start1]);
+    expect(status0.state).toBe("running");
+    expect(status1.state).toBe("running");
+
+    // Subsequent ensureTranscodeProfile() reuses the cached result without re-probing.
+    expect(await manager.ensureTranscodeProfile()).toEqual(resolvedProfile);
+    expect(probeCalls).toBe(1);
 
     await manager.shutdown();
   });

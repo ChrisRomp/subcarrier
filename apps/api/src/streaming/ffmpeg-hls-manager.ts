@@ -16,17 +16,20 @@ import {
 import { checkGenerationReady } from "./readiness.js";
 import { BoundedStderrBuffer, DEFAULT_MAX_STDERR_BYTES } from "./stderr-buffer.js";
 import {
+  DEFAULT_CPU_TRANSCODE_PROFILE,
   StreamConflictError,
   StreamNotFoundError,
   StreamReadinessError,
   StreamStopError,
   StreamValidationError,
+  TranscodeUnavailableError,
   type ChildProcessLike,
   type Clock,
   type ConfirmedStreamStopEvent,
   type FfmpegHlsManagerOptions,
   type FsHelpers,
   type HlsVariant,
+  type ResolvedTranscodeProfile,
   type RetuneStreamRequest,
   type SpawnFn,
   type StartStreamRequest,
@@ -137,6 +140,9 @@ export class FfmpegHlsManager {
   private readonly randomHex?: () => string;
   private readonly onUnexpectedExit?: (event: UnexpectedStreamExitEvent) => void | Promise<void>;
   private readonly onConfirmedStop?: (event: ConfirmedStreamStopEvent) => void | Promise<void>;
+  private readonly resolveTranscodeProfileFn?: () => Promise<ResolvedTranscodeProfile>;
+  private resolvedTranscodeProfile: ResolvedTranscodeProfile | null;
+  private transcodeProfilePromise: Promise<ResolvedTranscodeProfile> | null = null;
 
   private readonly activeLeases = new Map<string, ActiveGeneration>();
   private readonly retiredGenerations = new Map<string, ActiveGeneration>();
@@ -186,6 +192,10 @@ export class FfmpegHlsManager {
     this.randomHex = options.randomHex;
     this.onUnexpectedExit = options.onUnexpectedExit;
     this.onConfirmedStop = options.onConfirmedStop;
+    this.resolveTranscodeProfileFn = options.resolveTranscodeProfile;
+    this.resolvedTranscodeProfile =
+      options.transcodeProfile ??
+      (options.resolveTranscodeProfile ? null : DEFAULT_CPU_TRANSCODE_PROFILE);
 
     // Eagerly validate tunerBaseUrl format at construction time.
     buildTunerStreamUrl({
@@ -194,6 +204,32 @@ export class FfmpegHlsManager {
       channel: "1",
       transcodeProfile: this.defaultTranscodeProfile,
     });
+  }
+
+  getTranscodeProfile(): ResolvedTranscodeProfile | null {
+    return this.resolvedTranscodeProfile;
+  }
+
+  async ensureTranscodeProfile(): Promise<ResolvedTranscodeProfile> {
+    if (this.resolvedTranscodeProfile !== null) {
+      return this.resolvedTranscodeProfile;
+    }
+    if (!this.resolveTranscodeProfileFn) {
+      this.resolvedTranscodeProfile = DEFAULT_CPU_TRANSCODE_PROFILE;
+      return this.resolvedTranscodeProfile;
+    }
+    if (!this.transcodeProfilePromise) {
+      this.transcodeProfilePromise = this.resolveTranscodeProfileFn()
+        .then((profile) => {
+          this.resolvedTranscodeProfile = profile;
+          return profile;
+        })
+        .catch((err) => {
+          this.transcodeProfilePromise = null;
+          throw err;
+        });
+    }
+    return this.transcodeProfilePromise;
   }
 
   async start(request: StartStreamRequest): Promise<StreamStatus> {
@@ -516,9 +552,66 @@ export class FfmpegHlsManager {
     return false;
   }
 
+  private hasStoppingGenerationForTuner(tunerId: string): boolean {
+    for (const record of this.stoppingGenerations) {
+      if (record.tunerId === tunerId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private async launchGeneration(
     leaseId: string,
     request: StartStreamRequest,
+  ): Promise<ActiveGeneration> {
+    const resolvedProfile = await this.ensureTranscodeProfile();
+    if (!resolvedProfile.ready) {
+      throw new TranscodeUnavailableError(
+        `Hardware transcoding backend (${resolvedProfile.requested}) is unavailable.`,
+        resolvedProfile.requested,
+        resolvedProfile.reason ?? "probe_failed",
+      );
+    }
+
+    try {
+      return await this.launchGenerationAttempt(leaseId, request, resolvedProfile);
+    } catch (err) {
+      const canFallbackToCpu =
+        resolvedProfile.active !== "cpu" &&
+        resolvedProfile.fallbackPolicy === "cpu" &&
+        err instanceof StreamReadinessError &&
+        !this.shuttingDown &&
+        !this.hasStoppingGenerationForTuner(request.tunerId);
+
+      if (!canFallbackToCpu) {
+        throw err;
+      }
+
+      const cpuFallbackProfile: ResolvedTranscodeProfile = {
+        requested: resolvedProfile.requested,
+        active: "cpu",
+        fallbackPolicy: resolvedProfile.fallbackPolicy,
+        fallbackActive: true,
+        ready: true,
+        devicePath: resolvedProfile.devicePath,
+        reason: resolvedProfile.reason,
+      };
+      this.logger.warn("hardware transcode failed before readiness; retrying with cpu fallback", {
+        leaseId,
+        tunerId: request.tunerId,
+        channel: request.channel,
+        failedBackend: resolvedProfile.active,
+        error: err.message,
+      });
+      return this.launchGenerationAttempt(leaseId, request, cpuFallbackProfile);
+    }
+  }
+
+  private async launchGenerationAttempt(
+    leaseId: string,
+    request: StartStreamRequest,
+    resolvedTranscodeProfile: ResolvedTranscodeProfile,
   ): Promise<ActiveGeneration> {
     const effectiveProfile =
       request.transcodeProfile === undefined
@@ -542,6 +635,13 @@ export class FfmpegHlsManager {
     });
     const generationDir = resolveGenerationDir(this.hlsOutputRoot, generationId);
 
+    const args = buildFfmpegHlsArgs({
+      streamUrl,
+      generationDir,
+      variants,
+      transcodeProfile: resolvedTranscodeProfile,
+    });
+
     await this.fsHelpers.mkdir(generationDir, { recursive: true, mode: 0o770 });
     for (const variant of variants) {
       await this.fsHelpers.mkdir(path.join(generationDir, variant), {
@@ -555,7 +655,6 @@ export class FfmpegHlsManager {
       throw new StreamConflictError("Stream manager is shutting down.");
     }
 
-    const args = buildFfmpegHlsArgs({ streamUrl, generationDir, variants });
     const redactContext = { streamUrl, tunerHost };
     const stderrBuffer = new BoundedStderrBuffer(this.maxStderrBytes, redactContext);
 
@@ -565,6 +664,8 @@ export class FfmpegHlsManager {
       tunerId: request.tunerId,
       channel: request.channel,
       transcodeProfile,
+      hwBackend: resolvedTranscodeProfile.active,
+      fallbackActive: resolvedTranscodeProfile.fallbackActive,
       variants,
     });
 
