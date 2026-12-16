@@ -21,6 +21,8 @@ import {
 import {
   createFfmpegHlsManager,
   createFfmpegStreamDriver,
+  probeTranscodeCapabilities,
+  type ResolvedTranscodeProfile,
   type StreamStatus,
 } from "./streaming/index.js";
 
@@ -173,7 +175,13 @@ export interface AppRuntime {
   readonly streamManager: StreamManagerLike;
   readonly heartbeatIntervalMs: number;
   readonly defaultChannelFilter: DefaultChannelFilter;
+  init?(): Promise<ResolvedTranscodeProfile>;
+  getTranscodeProfile?(): ResolvedTranscodeProfile | null;
   close(): Promise<void>;
+}
+
+export interface CreateRuntimeOptions {
+  probeTranscode?: typeof probeTranscodeCapabilities;
 }
 
 export function parseTrustProxy(raw: string | undefined): TrustProxyConfig {
@@ -199,7 +207,11 @@ export function parseTrustProxy(raw: string | undefined): TrustProxyConfig {
   return trimmed;
 }
 
-export function createRuntime(config: AppConfig): AppRuntime {
+export function createRuntime(
+  config: AppConfig,
+  options: CreateRuntimeOptions = {},
+): AppRuntime {
+  const probeTranscode = options.probeTranscode ?? probeTranscodeCapabilities;
   const hdhrClient: HdhrClient = createHdhrClient({
     baseUrl: config.hdhomerunUrl,
     apiBaseUrl: config.hdhrApiBaseUrl,
@@ -219,6 +231,13 @@ export function createRuntime(config: AppConfig): AppRuntime {
     ffmpegPath: config.ffmpegBin,
     hlsOutputRoot: config.hlsRoot,
     defaultTranscodeProfile: config.hdhrTranscodeProfile,
+    resolveTranscodeProfile: () =>
+      probeTranscode({
+        ffmpegPath: config.ffmpegBin,
+        mode: config.transcodeHwAccel,
+        fallbackPolicy: config.transcodeHwFallback,
+        devicePath: config.transcodeHwDevice,
+      }),
     readinessTimeoutMs: config.streamOpenTimeoutMs,
     onUnexpectedExit: (event) =>
       brokerRef.current?.handleStreamExit(event.leaseId, event.generationId),
@@ -255,6 +274,12 @@ export function createRuntime(config: AppConfig): AppRuntime {
     streamManager,
     heartbeatIntervalMs: config.streamHeartbeatIntervalMs,
     defaultChannelFilter: config.defaultChannelFilter,
+    init(): Promise<ResolvedTranscodeProfile> {
+      return streamManager.ensureTranscodeProfile();
+    },
+    getTranscodeProfile(): ResolvedTranscodeProfile | null {
+      return streamManager.getTranscodeProfile();
+    },
     close(): Promise<void> {
       if (!closePromise) {
         closePromise = (async () => {

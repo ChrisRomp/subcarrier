@@ -2,6 +2,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildApp, resolveWebRoot } from "../src/app.js";
+import { loadAppConfig } from "../src/config.js";
+import { createRuntime } from "../src/runtime.js";
+import type { ResolvedTranscodeProfile } from "../src/streaming/index.js";
 
 describe("GET /api/health", () => {
   let app: Awaited<ReturnType<typeof buildApp>> | undefined;
@@ -37,5 +40,166 @@ describe("resolveWebRoot", () => {
 
     expect(resolveWebRoot()).toBe(expected);
     expect(resolveWebRoot("file:///app/apps/api/dist/app.js")).toBe("/app/apps/web/dist");
+  });
+});
+
+describe("hardware transcode readiness and watch error mapping", () => {
+  let app: Awaited<ReturnType<typeof buildApp>> | undefined;
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await app?.close();
+    app = undefined;
+  });
+
+  function createRuntimeWithTranscode(profile: ResolvedTranscodeProfile) {
+    const config = loadAppConfig({
+      HDHOMERUN_URL: "http://192.168.50.10",
+      TRANSCODE_HW_ACCEL: profile.requested,
+      TRANSCODE_HW_FALLBACK: profile.fallbackPolicy,
+      ...(profile.devicePath ? { TRANSCODE_HW_DEVICE: profile.devicePath } : {}),
+    });
+    const runtime = createRuntime(config, {
+      probeTranscode: async () => profile,
+    });
+    vi.spyOn(runtime.catalog, "getSnapshot").mockReturnValue({
+      device: {
+        friendlyName: "HDHomeRun FLEX 4K",
+        modelNumber: "HDFX-4K",
+        deviceId: "12345678",
+        firmwareName: "hdhomerun",
+        firmwareVersion: "20240101",
+        tunerCount: 2,
+      },
+      channels: [
+        {
+          guideNumber: "2.1",
+          guideName: "WCBS",
+          affiliate: "CBS",
+          imageUrl: null,
+          videoCodec: "MPEG2",
+          audioCodec: "AC3",
+          hd: true,
+          favorite: true,
+          drm: false,
+          current: null,
+          next: null,
+          programs: [],
+        },
+      ],
+      catalogUpdatedAt: 1_700_000_000_000,
+      guideUpdatedAt: null,
+      guideStatus: "unavailable",
+      guideError: null,
+    });
+    vi.spyOn(runtime.catalog, "getCatalog").mockImplementation(async () =>
+      runtime.catalog.getSnapshot(),
+    );
+    vi.spyOn(runtime.hdhrClient, "getStatus").mockResolvedValue([
+      {
+        resource: "tuner0",
+        busy: false,
+        channelNumber: null,
+        channelName: null,
+        signalStrengthPercent: null,
+        signalQualityPercent: null,
+        symbolQualityPercent: null,
+      },
+      {
+        resource: "tuner1",
+        busy: false,
+        channelNumber: null,
+        channelName: null,
+        signalStrengthPercent: null,
+        signalQualityPercent: null,
+        symbolQualityPercent: null,
+      },
+    ]);
+    return runtime;
+  }
+
+  it("includes transcode summary in 200 GET /api/health/ready without exposing device paths", async () => {
+    const runtime = createRuntimeWithTranscode({
+      requested: "cpu",
+      active: "cpu",
+      fallbackPolicy: "cpu",
+      fallbackActive: false,
+      ready: true,
+    });
+    app = buildApp({ runtime });
+
+    const response = await app.inject({ method: "GET", url: "/api/health/ready" });
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({
+      status: "ready",
+      service: "subcarrier",
+      device: {
+        friendlyName: "HDHomeRun FLEX 4K",
+        modelNumber: "HDFX-4K",
+        tunerCount: 2,
+      },
+      transcode: {
+        requested: "cpu",
+        active: "cpu",
+        fallbackActive: false,
+      },
+    });
+  });
+
+  it("returns 503 transcode_unavailable from GET /api/health/ready even when HDHomeRun catalog is reachable", async () => {
+    const runtime = createRuntimeWithTranscode({
+      requested: "vaapi",
+      active: "vaapi",
+      fallbackPolicy: "fail",
+      fallbackActive: false,
+      ready: false,
+      devicePath: "/dev/dri/renderD128",
+      reason: "device_unavailable",
+      diagnostic: "missing /dev/dri/renderD128",
+    });
+    app = buildApp({ runtime });
+
+    const response = await app.inject({ method: "GET", url: "/api/health/ready" });
+    expect(response.statusCode).toBe(503);
+    const body = response.json();
+    expect(body).toEqual({
+      status: "not_ready",
+      service: "subcarrier",
+      reason: "transcode_unavailable",
+      transcode: {
+        requested: "vaapi",
+        active: "vaapi",
+        fallbackActive: false,
+      },
+    });
+    expect(JSON.stringify(body)).not.toContain("/dev/dri");
+  });
+
+  it("maps TranscodeUnavailableError on POST /api/watch to 503 transcode_unavailable and leaves no leaked tuner lease", async () => {
+    const runtime = createRuntimeWithTranscode({
+      requested: "vaapi",
+      active: "vaapi",
+      fallbackPolicy: "fail",
+      fallbackActive: false,
+      ready: false,
+      devicePath: "/dev/dri/renderD128",
+      reason: "device_unavailable",
+      diagnostic: "missing /dev/dri/renderD128",
+    });
+    app = buildApp({ runtime });
+
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/watch",
+      headers: { "content-type": "application/json" },
+      payload: { channelId: "2.1" },
+    });
+
+    expect(response.statusCode).toBe(503);
+    const body = response.json();
+    expect(body.error?.code).toBe("transcode_unavailable");
+    expect(JSON.stringify(body)).not.toContain("/dev/dri");
+    expect(runtime.broker.getSnapshot().leases).toEqual([]);
+    expect(runtime.streamManager.status()).toEqual([]);
   });
 });

@@ -138,6 +138,33 @@ export async function startServer(
       }
     });
 
+    if (isAppRuntime(runtime) && runtime.init) {
+      const transcodeProfile = await runtime.init();
+      const logFields = {
+        requested: transcodeProfile.requested,
+        active: transcodeProfile.active,
+        fallbackActive: transcodeProfile.fallbackActive,
+        ready: transcodeProfile.ready,
+        ...(transcodeProfile.vaapi ? { vaapi: transcodeProfile.vaapi } : {}),
+        ...(transcodeProfile.qsv ? { qsv: transcodeProfile.qsv } : {}),
+        ...(transcodeProfile.reason ? { reason: transcodeProfile.reason } : {}),
+        ...(transcodeProfile.diagnostic ? { diagnostic: transcodeProfile.diagnostic } : {}),
+      };
+      if (!transcodeProfile.ready) {
+        app.log.error(
+          { transcode: logFields },
+          "hardware transcode unavailable; readiness will report 503",
+        );
+      } else if (transcodeProfile.fallbackActive) {
+        app.log.warn(
+          { transcode: logFields },
+          "hardware transcode unavailable; fell back to cpu",
+        );
+      } else {
+        app.log.info({ transcode: logFields }, "transcode backend initialized");
+      }
+    }
+
     await app.listen({ host, port });
     for (const signal of SHUTDOWN_SIGNALS) {
       signalTarget.on(signal, onShutdownSignal);

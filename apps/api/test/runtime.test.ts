@@ -281,4 +281,40 @@ describe("createRuntimeFromEnv", () => {
 
     await runtime.close();
   });
+
+  it("wires probeTranscode with HW transcode config, caches runtime.init() single-flight, and exposes getTranscodeProfile()", async () => {
+    const config = loadAppConfig({
+      HDHOMERUN_URL: "http://192.168.50.10",
+      FFMPEG_BIN: "/usr/local/bin/ffmpeg",
+      TRANSCODE_HW_ACCEL: "vaapi",
+      TRANSCODE_HW_FALLBACK: "fail",
+      TRANSCODE_HW_DEVICE: "/dev/dri/renderD129",
+    });
+
+    const probeTranscode = vi.fn(async () => ({
+      requested: "vaapi" as const,
+      active: "vaapi" as const,
+      fallbackPolicy: "fail" as const,
+      fallbackActive: false,
+      ready: true,
+      devicePath: "/dev/dri/renderD129",
+      vaapi: { lowPower: true, rateControl: "vbr" as const },
+    }));
+
+    const runtime = createRuntime(config, { probeTranscode });
+    expect(runtime.getTranscodeProfile?.()).toBeNull();
+
+    const [p1, p2] = await Promise.all([runtime.init!(), runtime.init!()]);
+    expect(probeTranscode).toHaveBeenCalledTimes(1);
+    expect(probeTranscode).toHaveBeenCalledWith({
+      ffmpegPath: "/usr/local/bin/ffmpeg",
+      mode: "vaapi",
+      fallbackPolicy: "fail",
+      devicePath: "/dev/dri/renderD129",
+    });
+    expect(p1).toEqual(p2);
+    expect(runtime.getTranscodeProfile?.()).toEqual(p1);
+
+    await runtime.close();
+  });
 });

@@ -2,6 +2,8 @@ import { EventEmitter } from "node:events";
 import { createServer } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "../src/app.js";
+import { loadAppConfig } from "../src/config.js";
+import { createRuntime } from "../src/runtime.js";
 import { startServer } from "../src/server.js";
 
 async function getFreePort(): Promise<number> {
@@ -285,5 +287,62 @@ describe("startServer", () => {
     expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
     expect(String(consoleErrorSpy.mock.calls[0]?.[0])).toMatch(/TRUST_PROXY/i);
     expect(process.exitCode).toBe(1);
+  });
+
+  it("initializes runtime transcode probe on startup, logs without device path, and serves live=200 ready=503 when unready", async () => {
+    const port = await getFreePort();
+    const signalTarget = new EventEmitter();
+    const probeTranscode = vi.fn(async () => ({
+      requested: "vaapi" as const,
+      active: "vaapi" as const,
+      fallbackPolicy: "fail" as const,
+      fallbackActive: false,
+      ready: false,
+      devicePath: "/dev/dri/renderD128",
+      reason: "device_unavailable" as const,
+      diagnostic: "render node missing",
+    }));
+
+    const config = loadAppConfig({
+      HDHOMERUN_URL: "http://192.168.50.10",
+      TRANSCODE_HW_ACCEL: "vaapi",
+    });
+    const runtime = createRuntime(config, { probeTranscode });
+    const app = buildApp({ runtime });
+    const errorLogSpy = vi.spyOn(app.log, "error");
+
+    const started = await startServer({
+      app,
+      runtime,
+      env: { HOST: "127.0.0.1", PORT: String(port), NODE_ENV: "test" },
+      signalTarget,
+    });
+
+    expect(started).toBe(app);
+    expect(probeTranscode).toHaveBeenCalledTimes(1);
+    expect(errorLogSpy).toHaveBeenCalledTimes(1);
+    const loggedPayload = JSON.stringify(errorLogSpy.mock.calls[0]);
+    expect(loggedPayload).toContain("vaapi");
+    expect(loggedPayload).not.toContain("/dev/dri/renderD128");
+
+    try {
+      const live = await app.inject({ method: "GET", url: "/api/health/live" });
+      expect(live.statusCode).toBe(200);
+
+      const ready = await app.inject({ method: "GET", url: "/api/health/ready" });
+      expect(ready.statusCode).toBe(503);
+      expect(ready.json()).toEqual({
+        status: "not_ready",
+        service: "subcarrier",
+        reason: "transcode_unavailable",
+        transcode: {
+          requested: "vaapi",
+          active: "vaapi",
+          fallbackActive: false,
+        },
+      });
+    } finally {
+      await app.close();
+    }
   });
 });

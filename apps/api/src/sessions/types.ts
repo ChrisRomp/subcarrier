@@ -123,17 +123,30 @@ export interface ViewerSession {
 
 export type TuneResult =
   | { readonly ok: true; readonly session: ViewerSession }
-  | { readonly ok: false; readonly reason: "busy" | "invalid" | "unavailable" | "stream_error" };
+  | {
+      readonly ok: false;
+      readonly reason: "busy" | "invalid" | "unavailable" | "stream_error" | "transcode_unavailable";
+    };
 
 export type ChangeQualityResult =
   | { readonly ok: true; readonly session: ViewerSession }
-  | { readonly ok: false; readonly reason: "not_found" | "forbidden" | "invalid" | "stream_error" };
+  | {
+      readonly ok: false;
+      readonly reason: "not_found" | "forbidden" | "invalid" | "stream_error" | "transcode_unavailable";
+    };
 
 export type ChangeChannelResult =
   | { readonly ok: true; readonly session: ViewerSession }
   | {
       readonly ok: false;
-      readonly reason: "not_found" | "forbidden" | "busy" | "invalid" | "unavailable" | "stream_error";
+      readonly reason:
+        | "not_found"
+        | "forbidden"
+        | "busy"
+        | "invalid"
+        | "unavailable"
+        | "stream_error"
+        | "transcode_unavailable";
     };
 
 export type LeaveResult =

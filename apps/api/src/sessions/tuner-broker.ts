@@ -164,7 +164,13 @@ export class TunerBroker {
         generation = started.generation;
       } catch (error) {
         this.reportError(error, { operation: "start", leaseId, tunerId });
-        return { ok: false, reason: "stream_error" };
+        return {
+          ok: false,
+          reason:
+            error instanceof Error && error.name === "TranscodeUnavailableError"
+              ? "transcode_unavailable"
+              : "stream_error",
+        };
       }
 
       const now = this.clock.now();
@@ -279,7 +285,13 @@ export class TunerBroker {
           generation = started.generation;
         } catch (error) {
           this.reportError(error, { operation: "start", leaseId: newLeaseId, tunerId });
-          return { ok: false, reason: "stream_error" };
+          return {
+            ok: false,
+            reason:
+              error instanceof Error && error.name === "TranscodeUnavailableError"
+                ? "transcode_unavailable"
+                : "stream_error",
+          };
         }
 
         if (this.isViewerExpired(viewer, this.clock.now())) {
@@ -335,7 +347,13 @@ export class TunerBroker {
           tunerId: lease.tunerId,
         });
         await this.cleanupLease(lease);
-        return { ok: false, reason: "stream_error" };
+        return {
+          ok: false,
+          reason:
+            error instanceof Error && error.name === "TranscodeUnavailableError"
+              ? "transcode_unavailable"
+              : "stream_error",
+        };
       }
 
       lease.channelId = channelId;
@@ -487,7 +505,13 @@ export class TunerBroker {
           tunerId: lease.tunerId,
         });
         await this.cleanupLease(lease);
-        return { ok: false, reason: "stream_error" };
+        return {
+          ok: false,
+          reason:
+            error instanceof Error && error.name === "TranscodeUnavailableError"
+              ? "transcode_unavailable"
+              : "stream_error",
+        };
       }
 
       lease.quality = quality;
