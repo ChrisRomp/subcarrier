@@ -1,5 +1,24 @@
 import { z } from "zod";
 import { HDHR_TRANSCODE_PROFILES, type HdhrTranscodeProfile } from "./sessions/types.js";
+import {
+  DEFAULT_TRANSCODE_HW_DEVICE,
+  TRANSCODE_HW_ACCEL_MODES,
+  TRANSCODE_HW_FALLBACK_POLICIES,
+  isValidHwDevicePath,
+  resolveDefaultHwFallback,
+  type TranscodeHwAccelMode,
+  type TranscodeHwFallbackPolicy,
+} from "./streaming/types.js";
+
+export {
+  DEFAULT_TRANSCODE_HW_DEVICE,
+  TRANSCODE_HW_ACCEL_MODES,
+  TRANSCODE_HW_FALLBACK_POLICIES,
+  isValidHwDevicePath,
+  resolveDefaultHwFallback,
+  type TranscodeHwAccelMode,
+  type TranscodeHwFallbackPolicy,
+};
 
 const serverConfigSchema = z.object({
   HOST: z.string().trim().min(1).default("0.0.0.0"),
@@ -126,6 +145,24 @@ const appConfigSchema = serverConfigSchema
     STREAM_IDLE_GRACE_MS: z.coerce.number().int().min(0).default(5_000),
     HDHR_TRANSCODE_PROFILE: z.enum(HDHR_TRANSCODE_PROFILES).default("none"),
     FFMPEG_BIN: z.string().trim().min(1).default("ffmpeg"),
+    TRANSCODE_HW_ACCEL: z.preprocess(
+      (value) => (value === "" ? undefined : value),
+      z.enum(TRANSCODE_HW_ACCEL_MODES).default("cpu"),
+    ),
+    TRANSCODE_HW_FALLBACK: z.preprocess(
+      (value) => (value === "" ? undefined : value),
+      z.enum(TRANSCODE_HW_FALLBACK_POLICIES).optional(),
+    ),
+    TRANSCODE_HW_DEVICE: z.preprocess(
+      (value) => (value === "" ? undefined : value),
+      z
+        .string()
+        .default(DEFAULT_TRANSCODE_HW_DEVICE)
+        .refine(isValidHwDevicePath, {
+          message:
+            "TRANSCODE_HW_DEVICE must be a safe absolute /dev/ device path without traversal or option delimiters",
+        }),
+    ),
   })
   .superRefine((data, ctx) => {
     if (data.STREAM_IDLE_TIMEOUT_MS < data.STREAM_HEARTBEAT_INTERVAL_MS + MIN_HEARTBEAT_IDLE_HEADROOM_MS) {
@@ -156,6 +193,9 @@ export interface AppConfig extends ServerConfig {
   streamIdleGraceMs: number;
   hdhrTranscodeProfile: HdhrTranscodeProfile;
   ffmpegBin: string;
+  transcodeHwAccel: TranscodeHwAccelMode;
+  transcodeHwFallback: TranscodeHwFallbackPolicy;
+  transcodeHwDevice: string;
 }
 
 export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
@@ -183,5 +223,9 @@ export function loadAppConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     streamIdleGraceMs: config.STREAM_IDLE_GRACE_MS,
     hdhrTranscodeProfile: config.HDHR_TRANSCODE_PROFILE,
     ffmpegBin: config.FFMPEG_BIN,
+    transcodeHwAccel: config.TRANSCODE_HW_ACCEL,
+    transcodeHwFallback:
+      config.TRANSCODE_HW_FALLBACK ?? resolveDefaultHwFallback(config.TRANSCODE_HW_ACCEL),
+    transcodeHwDevice: config.TRANSCODE_HW_DEVICE,
   };
 }

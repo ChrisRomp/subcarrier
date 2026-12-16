@@ -22,6 +22,7 @@ import {
   HLS_VARIANTS,
   type ViewerSession,
 } from "./sessions/index.js";
+import { toPublicTranscodeStatus } from "./streaming/index.js";
 
 const healthResponseSchema = z.object({
   status: z.literal("ok"),
@@ -85,6 +86,9 @@ const LOG_REDACT_PATHS = [
   "*.viewerToken",
   "*.token",
   "*.viewerId",
+  "*.leaseId",
+  "*.generationId",
+  "*.previousGenerationId",
   "*.deviceAuth",
   "*.DeviceAuth",
 ];
@@ -194,6 +198,7 @@ type BrokerFailureReason =
   | "busy"
   | "unavailable"
   | "stream_error"
+  | "transcode_unavailable"
   | "not_found"
   | "forbidden";
 
@@ -214,6 +219,13 @@ function sendBrokerError(reply: FastifyReply, reason: BrokerFailureReason) {
       return sendError(reply, 409, "tuner_busy", "All tuners are currently busy");
     case "stream_error":
       return sendError(reply, 502, "stream_error", "Failed to start or retune stream");
+    case "transcode_unavailable":
+      return sendError(
+        reply,
+        503,
+        "transcode_unavailable",
+        "Hardware transcoding backend is currently unavailable",
+      );
     case "unavailable":
       return sendError(
         reply,
@@ -601,6 +613,17 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
       });
     }
     try {
+      const initializedProfile = runtime.init ? await runtime.init() : null;
+      const transcodeProfile = runtime.getTranscodeProfile?.() ?? initializedProfile;
+      if (transcodeProfile && !transcodeProfile.ready) {
+        return reply.code(503).send({
+          status: "not_ready",
+          service: "subcarrier",
+          reason: "transcode_unavailable",
+          transcode: toPublicTranscodeStatus(transcodeProfile),
+        });
+      }
+
       let snapshot = runtime.catalog.getSnapshot();
       if (!snapshot.device) {
         snapshot = await runtime.catalog.refreshCatalogMetadata();
@@ -620,6 +643,9 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
           modelNumber: snapshot.device.modelNumber,
           tunerCount: snapshot.device.tunerCount,
         },
+        ...(transcodeProfile
+          ? { transcode: toPublicTranscodeStatus(transcodeProfile) }
+          : {}),
       });
     } catch {
       return reply.code(503).send({

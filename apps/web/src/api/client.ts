@@ -36,6 +36,9 @@ export function formatApiError(
       if (code === "service_unconfigured") {
         return "The TV tuner is currently unavailable because the HDHomeRun device is not configured.";
       }
+      if (code === "transcode_unavailable") {
+        return "Hardware video transcoding is currently unavailable. Check the server GPU device or transcoding settings and try again.";
+      }
       return "The TV tuner is currently unavailable. Check that your HDHomeRun is online and try again.";
     case 401:
       return "Your viewing session ended. Select a channel to start watching again.";

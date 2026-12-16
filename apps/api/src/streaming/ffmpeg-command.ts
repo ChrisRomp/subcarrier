@@ -1,12 +1,17 @@
 import { randomBytes } from "node:crypto";
 import path from "node:path";
 import {
+  DEFAULT_CPU_TRANSCODE_PROFILE,
   DEFAULT_HLS_VARIANT,
+  DEFAULT_TRANSCODE_HW_DEVICE,
   HLS_VARIANTS,
   StreamValidationError,
+  TranscodeUnavailableError,
   isHdhrTranscodeProfile,
   isHlsVariant,
+  isValidHwDevicePath,
   type HlsVariant,
+  type ResolvedTranscodeProfile,
   type TranscodeProfile,
 } from "./types.js";
 
@@ -187,6 +192,7 @@ export interface HlsVariantSpec {
   readonly videoBitrate: string;
   readonly maxrate: string;
   readonly bufsize: string;
+  readonly cqpQp: number;
   readonly audioBitrate: string;
 }
 
@@ -198,6 +204,7 @@ const HLS_VARIANT_SPECS: Readonly<Record<HlsVariant, HlsVariantSpec>> = {
     videoBitrate: "2800k",
     maxrate: "3000k",
     bufsize: "5600k",
+    cqpQp: 23,
     audioBitrate: "128k",
   },
   "540p": {
@@ -207,6 +214,7 @@ const HLS_VARIANT_SPECS: Readonly<Record<HlsVariant, HlsVariantSpec>> = {
     videoBitrate: "1500k",
     maxrate: "1650k",
     bufsize: "3000k",
+    cqpQp: 25,
     audioBitrate: "128k",
   },
   "360p": {
@@ -216,6 +224,7 @@ const HLS_VARIANT_SPECS: Readonly<Record<HlsVariant, HlsVariantSpec>> = {
     videoBitrate: "800k",
     maxrate: "880k",
     bufsize: "1600k",
+    cqpQp: 27,
     audioBitrate: "96k",
   },
 };
@@ -247,36 +256,96 @@ export interface BuildFfmpegHlsArgsInput {
   streamUrl: string;
   generationDir: string;
   variants?: readonly HlsVariant[];
+  transcodeProfile?: ResolvedTranscodeProfile;
 }
 
-export function buildFfmpegHlsArgs(input: BuildFfmpegHlsArgsInput): string[] {
-  const genDir = input.generationDir;
-  const variants = validateHlsVariants(input.variants);
-  const specs = variants.map((variant) => HLS_VARIANT_SPECS[variant]);
+function resolveValidatedDevicePath(profile: ResolvedTranscodeProfile): string {
+  const devicePath = profile.devicePath ?? DEFAULT_TRANSCODE_HW_DEVICE;
+  if (!isValidHwDevicePath(devicePath)) {
+    throw new StreamValidationError(
+      `Invalid hardware transcode device path: ${devicePath}`,
+    );
+  }
+  return devicePath;
+}
 
-  let filterComplex: string;
-  if (specs.length === 1) {
-    const spec = specs[0]!;
-    filterComplex = `[0:v]fps=30000/1001,scale=${spec.width}:${spec.height}:flags=bicubic[v${spec.height}]`;
-  } else {
-    const splitOutputs = specs.map((spec) => `[v${spec.height}in]`).join("");
-    const scaleChains = specs
-      .map(
-        (spec) =>
-          `[v${spec.height}in]scale=${spec.width}:${spec.height}:flags=bicubic[v${spec.height}]`,
-      )
-      .join(";");
-    filterComplex = `[0:v]fps=30000/1001,split=${specs.length}${splitOutputs};${scaleChains}`;
+function buildHwInputArgs(profile: ResolvedTranscodeProfile): string[] {
+  switch (profile.active) {
+    case "cpu":
+      return [];
+    case "vaapi": {
+      const devicePath = resolveValidatedDevicePath(profile);
+      return [
+        "-init_hw_device",
+        `vaapi=va:${devicePath}`,
+        "-filter_hw_device",
+        "va",
+        "-hwaccel",
+        "vaapi",
+        "-hwaccel_device",
+        devicePath,
+        "-hwaccel_output_format",
+        "vaapi",
+      ];
+    }
+    case "qsv": {
+      const devicePath = resolveValidatedDevicePath(profile);
+      return [
+        "-init_hw_device",
+        `vaapi=va:${devicePath}`,
+        "-init_hw_device",
+        "qsv=qsv@va",
+        "-filter_hw_device",
+        "qsv",
+      ];
+    }
+    case "nvenc":
+      return ["-init_hw_device", "cuda=cu", "-filter_hw_device", "cu"];
+  }
+}
+
+function buildVideoFilterComplex(
+  specs: readonly HlsVariantSpec[],
+  profile: ResolvedTranscodeProfile,
+): string {
+  let prefix: string;
+  let scaleFilter: (spec: HlsVariantSpec) => string;
+
+  switch (profile.active) {
+    case "cpu":
+      prefix = "[0:v]fps=30000/1001";
+      scaleFilter = (spec) => `scale=${spec.width}:${spec.height}:flags=bicubic`;
+      break;
+    case "vaapi":
+      prefix = "[0:v]format=nv12|vaapi,hwupload,fps=30000/1001";
+      scaleFilter = (spec) => `scale_vaapi=w=${spec.width}:h=${spec.height}:format=nv12`;
+      break;
+    case "qsv":
+      prefix = "[0:v]fps=30000/1001,format=nv12|qsv,hwupload=extra_hw_frames=64";
+      scaleFilter = (spec) => `scale_qsv=w=${spec.width}:h=${spec.height}:format=nv12`;
+      break;
+    case "nvenc":
+      prefix = "[0:v]fps=30000/1001,format=nv12|cuda,hwupload_cuda";
+      scaleFilter = (spec) => `scale_cuda=w=${spec.width}:h=${spec.height}:format=nv12`;
+      break;
   }
 
-  const mapArgs: string[] = [];
-  const videoBitrateArgs: string[] = [];
-  const audioBitrateArgs: string[] = [];
-  const varStreamMapEntries: string[] = [];
+  if (specs.length === 1) {
+    const spec = specs[0]!;
+    return `${prefix},${scaleFilter(spec)}[v${spec.height}]`;
+  }
 
+  const splitOutputs = specs.map((spec) => `[v${spec.height}in]`).join("");
+  const scaleChains = specs
+    .map((spec) => `[v${spec.height}in]${scaleFilter(spec)}[v${spec.height}]`)
+    .join(";");
+  return `${prefix},split=${specs.length}${splitOutputs};${scaleChains}`;
+}
+
+function buildPerVariantBitrateArgs(specs: readonly HlsVariantSpec[]): string[] {
+  const args: string[] = [];
   specs.forEach((spec, index) => {
-    mapArgs.push("-map", `[v${spec.height}]`, "-map", "0:a:0");
-    videoBitrateArgs.push(
+    args.push(
       `-b:v:${index}`,
       spec.videoBitrate,
       `-maxrate:v:${index}`,
@@ -284,6 +353,136 @@ export function buildFfmpegHlsArgs(input: BuildFfmpegHlsArgsInput): string[] {
       `-bufsize:v:${index}`,
       spec.bufsize,
     );
+  });
+  return args;
+}
+
+function buildVideoEncoderArgs(
+  specs: readonly HlsVariantSpec[],
+  profile: ResolvedTranscodeProfile,
+): string[] {
+  switch (profile.active) {
+    case "cpu":
+      return [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-profile:v",
+        "main",
+        "-pix_fmt",
+        "yuv420p",
+        "-g",
+        "60",
+        "-keyint_min",
+        "60",
+        "-sc_threshold",
+        "0",
+        "-x264-params",
+        "keyint=60:min-keyint=60:scenecut=0:open-gop=0",
+        ...buildPerVariantBitrateArgs(specs),
+      ];
+    case "vaapi": {
+      const lowPower = profile.vaapi?.lowPower ?? false;
+      const rateControl = profile.vaapi?.rateControl ?? "vbr";
+      const rateArgs =
+        rateControl === "cqp"
+          ? [
+              "-rc_mode",
+              "CQP",
+              ...specs.flatMap((spec, index) => [
+                `-qp:v:${index}`,
+                String(spec.cqpQp),
+                `-b:v:${index}`,
+                spec.videoBitrate,
+              ]),
+            ]
+          : ["-rc_mode", "VBR", ...buildPerVariantBitrateArgs(specs)];
+      return [
+        "-c:v",
+        "h264_vaapi",
+        "-profile:v",
+        "main",
+        "-g",
+        "60",
+        "-idr_interval",
+        "0",
+        "-force_key_frames",
+        "expr:gte(t,n_forced*2)",
+        ...(lowPower ? ["-low_power", "1"] : []),
+        ...rateArgs,
+      ];
+    }
+    case "qsv": {
+      const lowPower = profile.qsv?.lowPower ?? false;
+      return [
+        "-c:v",
+        "h264_qsv",
+        "-profile:v",
+        "main",
+        "-preset",
+        "veryfast",
+        "-g",
+        "60",
+        "-forced_idr",
+        "1",
+        "-force_key_frames",
+        "expr:gte(t,n_forced*2)",
+        ...(lowPower ? ["-low_power", "1"] : []),
+        ...buildPerVariantBitrateArgs(specs),
+      ];
+    }
+    case "nvenc":
+      return [
+        "-c:v",
+        "h264_nvenc",
+        "-preset",
+        "p4",
+        "-tune",
+        "ll",
+        "-profile:v",
+        "main",
+        "-rc",
+        "vbr",
+        "-g",
+        "60",
+        "-no-scenecut",
+        "1",
+        "-forced-idr",
+        "1",
+        "-strict_gop",
+        "1",
+        "-force_key_frames",
+        "expr:gte(t,n_forced*2)",
+        ...buildPerVariantBitrateArgs(specs),
+      ];
+  }
+}
+
+export function buildFfmpegHlsArgs(input: BuildFfmpegHlsArgsInput): string[] {
+  const genDir = input.generationDir;
+  const variants = validateHlsVariants(input.variants);
+  const specs = variants.map((variant) => HLS_VARIANT_SPECS[variant]);
+  const profile = input.transcodeProfile ?? DEFAULT_CPU_TRANSCODE_PROFILE;
+
+  if (!profile.ready) {
+    throw new TranscodeUnavailableError(
+      `Hardware transcoding backend (${profile.requested}) is unavailable.`,
+      profile.requested,
+      profile.reason ?? "probe_failed",
+    );
+  }
+
+  const hwInputArgs = buildHwInputArgs(profile);
+  const filterComplex = buildVideoFilterComplex(specs, profile);
+  const videoEncoderArgs = buildVideoEncoderArgs(specs, profile);
+
+  const mapArgs: string[] = [];
+  const audioBitrateArgs: string[] = [];
+  const varStreamMapEntries: string[] = [];
+
+  specs.forEach((spec, index) => {
+    mapArgs.push("-map", `[v${spec.height}]`, "-map", "0:a:0");
     audioBitrateArgs.push(`-b:a:${index}`, spec.audioBitrate);
     varStreamMapEntries.push(`v:${index},a:${index},name:${spec.name}`);
   });
@@ -298,28 +497,13 @@ export function buildFfmpegHlsArgs(input: BuildFfmpegHlsArgsInput): string[] {
     "+genpts+discardcorrupt",
     "-rw_timeout",
     "10000000",
+    ...hwInputArgs,
     "-i",
     input.streamUrl,
     "-filter_complex",
     filterComplex,
     ...mapArgs,
-    "-c:v",
-    "libx264",
-    "-preset",
-    "veryfast",
-    "-profile:v",
-    "main",
-    "-pix_fmt",
-    "yuv420p",
-    "-g",
-    "60",
-    "-keyint_min",
-    "60",
-    "-sc_threshold",
-    "0",
-    "-x264-params",
-    "keyint=60:min-keyint=60:scenecut=0:open-gop=0",
-    ...videoBitrateArgs,
+    ...videoEncoderArgs,
     "-c:a",
     "aac",
     "-profile:a",

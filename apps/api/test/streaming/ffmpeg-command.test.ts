@@ -375,6 +375,173 @@ describe("ffmpeg-command", () => {
       expect(args[rwTimeoutIdx + 1]).toBe("10000000");
       expect(inputIdx).toBeGreaterThan(rwTimeoutIdx + 1);
     });
+
+    it("builds VA-API VBR single-variant arguments with hardware device init and scale_vaapi", () => {
+      const args = buildFfmpegHlsArgs({
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        generationDir: "/tmp/subcarrier/hls/gen-vaapi",
+        variants: ["720p"],
+        transcodeProfile: {
+          requested: "vaapi",
+          active: "vaapi",
+          fallbackPolicy: "fail",
+          fallbackActive: false,
+          ready: true,
+          devicePath: "/dev/dri/renderD128",
+          vaapi: { lowPower: false, rateControl: "vbr" },
+        },
+      });
+
+      const inputIdx = args.indexOf("-i");
+      expect(args.indexOf("-init_hw_device")).toBeGreaterThan(-1);
+      expect(args.indexOf("-init_hw_device")).toBeLessThan(inputIdx);
+      expect(args[args.indexOf("-init_hw_device") + 1]).toBe("vaapi=va:/dev/dri/renderD128");
+      expect(args[args.indexOf("-hwaccel") + 1]).toBe("vaapi");
+      expect(args[args.indexOf("-hwaccel_device") + 1]).toBe("/dev/dri/renderD128");
+      expect(args[args.indexOf("-hwaccel_output_format") + 1]).toBe("vaapi");
+      expect(args[args.indexOf("-filter_complex") + 1]).toBe(
+        "[0:v]format=nv12|vaapi,hwupload,fps=30000/1001,scale_vaapi=w=1280:h=720:format=nv12[v720]",
+      );
+      expect(args[args.indexOf("-c:v") + 1]).toBe("h264_vaapi");
+      expect(args[args.indexOf("-rc_mode") + 1]).toBe("VBR");
+      expect(args[args.indexOf("-idr_interval") + 1]).toBe("0");
+      expect(args[args.indexOf("-force_key_frames") + 1]).toBe("expr:gte(t,n_forced*2)");
+      expect(args[args.indexOf("-b:v:0") + 1]).toBe("2800k");
+      expect(args).not.toContain("libx264");
+      expect(args).not.toContain("-x264-params");
+      expect(args).not.toContain("-pix_fmt");
+      expect(args).not.toContain("-low_power");
+    });
+
+    it("builds VA-API low-power CQP multi-variant arguments with single upload before split", () => {
+      const args = buildFfmpegHlsArgs({
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        generationDir: "/tmp/subcarrier/hls/gen-vaapi-cqp",
+        variants: HLS_VARIANTS,
+        transcodeProfile: {
+          requested: "vaapi",
+          active: "vaapi",
+          fallbackPolicy: "fail",
+          fallbackActive: false,
+          ready: true,
+          devicePath: "/dev/dri/renderD129",
+          vaapi: { lowPower: true, rateControl: "cqp" },
+        },
+      });
+
+      expect(args[args.indexOf("-filter_complex") + 1]).toBe(
+        "[0:v]format=nv12|vaapi,hwupload,fps=30000/1001,split=3[v720in][v540in][v360in];[v720in]scale_vaapi=w=1280:h=720:format=nv12[v720];[v540in]scale_vaapi=w=960:h=540:format=nv12[v540];[v360in]scale_vaapi=w=640:h=360:format=nv12[v360]",
+      );
+      expect(args[args.indexOf("-low_power") + 1]).toBe("1");
+      expect(args[args.indexOf("-rc_mode") + 1]).toBe("CQP");
+      expect(args[args.indexOf("-qp:v:0") + 1]).toBe("23");
+      expect(args[args.indexOf("-qp:v:1") + 1]).toBe("25");
+      expect(args[args.indexOf("-qp:v:2") + 1]).toBe("27");
+      expect(args[args.indexOf("-b:v:0") + 1]).toBe("2800k");
+      expect(args[args.indexOf("-b:v:1") + 1]).toBe("1500k");
+      expect(args[args.indexOf("-b:v:2") + 1]).toBe("800k");
+      expect(args).not.toContain("-maxrate:v:0");
+      expect(args).not.toContain("-bufsize:v:0");
+    });
+
+    it("builds QSV arguments using VA-API device derivation, scale_qsv, and h264_qsv", () => {
+      const args = buildFfmpegHlsArgs({
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        generationDir: "/tmp/subcarrier/hls/gen-qsv",
+        variants: ["540p"],
+        transcodeProfile: {
+          requested: "qsv",
+          active: "qsv",
+          fallbackPolicy: "fail",
+          fallbackActive: false,
+          ready: true,
+          devicePath: "/dev/dri/renderD128",
+          qsv: { lowPower: true },
+        },
+      });
+
+      const inputIdx = args.indexOf("-i");
+      expect(args.slice(0, inputIdx)).toEqual(
+        expect.arrayContaining([
+          "-init_hw_device",
+          "vaapi=va:/dev/dri/renderD128",
+          "qsv=qsv@va",
+          "-filter_hw_device",
+          "qsv",
+        ]),
+      );
+      expect(args[args.indexOf("-filter_complex") + 1]).toBe(
+        "[0:v]fps=30000/1001,format=nv12|qsv,hwupload=extra_hw_frames=64,scale_qsv=w=960:h=540:format=nv12[v540]",
+      );
+      expect(args[args.indexOf("-c:v") + 1]).toBe("h264_qsv");
+      expect(args[args.indexOf("-forced_idr") + 1]).toBe("1");
+      expect(args[args.indexOf("-low_power") + 1]).toBe("1");
+      expect(args[args.indexOf("-b:v:0") + 1]).toBe("1500k");
+    });
+
+    it("builds NVENC arguments using CUDA upload, scale_cuda, and h264_nvenc", () => {
+      const args = buildFfmpegHlsArgs({
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        generationDir: "/tmp/subcarrier/hls/gen-nvenc",
+        variants: ["720p", "360p"],
+        transcodeProfile: {
+          requested: "nvenc",
+          active: "nvenc",
+          fallbackPolicy: "fail",
+          fallbackActive: false,
+          ready: true,
+        },
+      });
+
+      const inputIdx = args.indexOf("-i");
+      expect(args.slice(0, inputIdx)).toEqual(
+        expect.arrayContaining(["-init_hw_device", "cuda=cu", "-filter_hw_device", "cu"]),
+      );
+      expect(args[args.indexOf("-filter_complex") + 1]).toBe(
+        "[0:v]fps=30000/1001,format=nv12|cuda,hwupload_cuda,split=2[v720in][v360in];[v720in]scale_cuda=w=1280:h=720:format=nv12[v720];[v360in]scale_cuda=w=640:h=360:format=nv12[v360]",
+      );
+      expect(args[args.indexOf("-c:v") + 1]).toBe("h264_nvenc");
+      expect(args[args.indexOf("-preset") + 1]).toBe("p4");
+      expect(args[args.indexOf("-tune") + 1]).toBe("ll");
+      expect(args[args.indexOf("-rc") + 1]).toBe("vbr");
+      expect(args[args.indexOf("-no-scenecut") + 1]).toBe("1");
+      expect(args[args.indexOf("-forced-idr") + 1]).toBe("1");
+      expect(args[args.indexOf("-strict_gop") + 1]).toBe("1");
+      expect(args[args.indexOf("-b:v:0") + 1]).toBe("2800k");
+      expect(args[args.indexOf("-b:v:1") + 1]).toBe("800k");
+    });
+
+    it("rejects unready transcode profiles or unsafe device paths in buildFfmpegHlsArgs", () => {
+      expect(() =>
+        buildFfmpegHlsArgs({
+          streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+          generationDir: "/tmp/subcarrier/hls/gen-bad",
+          transcodeProfile: {
+            requested: "vaapi",
+            active: "vaapi",
+            fallbackPolicy: "fail",
+            fallbackActive: false,
+            ready: false,
+            reason: "device_unavailable",
+          },
+        }),
+      ).toThrow(/unavailable/i);
+
+      expect(() =>
+        buildFfmpegHlsArgs({
+          streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+          generationDir: "/tmp/subcarrier/hls/gen-bad-dev",
+          transcodeProfile: {
+            requested: "vaapi",
+            active: "vaapi",
+            fallbackPolicy: "fail",
+            fallbackActive: false,
+            ready: true,
+            devicePath: "/dev/dri/renderD128,evil=1",
+          },
+        }),
+      ).toThrow(/device path/i);
+    });
   });
 
   describe("redactSensitiveText", () => {

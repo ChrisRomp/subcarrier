@@ -12,6 +12,7 @@ RUN npm run build && npm prune --omit=dev
 
 FROM node:22-bookworm-slim AS runtime
 
+ARG TARGETARCH
 ARG APP_VERSION=0.1.0
 LABEL org.opencontainers.image.title="Subcarrier" \
       org.opencontainers.image.description="Self-hosted web player for live TV from an HDHomeRun tuner" \
@@ -24,9 +25,25 @@ ENV NODE_ENV=production \
     PORT=8080
 WORKDIR /app
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates ffmpeg \
-    && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    if [ "${arch}" = "amd64" ]; then \
+      sed -i 's/^Components: main$/Components: main non-free non-free-firmware/' /etc/apt/sources.list.d/debian.sources; \
+    fi; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      ca-certificates \
+      ffmpeg \
+      mesa-va-drivers \
+      vainfo; \
+    if [ "${arch}" = "amd64" ]; then \
+      apt-get install -y --no-install-recommends \
+        intel-media-va-driver-non-free \
+        i965-va-driver-shaders \
+        libmfx1 \
+        libmfx-gen1.2; \
+    fi; \
+    rm -rf /var/lib/apt/lists/*
 
 COPY --from=build --chown=node:node /app/node_modules ./node_modules
 COPY --from=build --chown=node:node /app/package.json ./package.json

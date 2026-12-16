@@ -16,17 +16,21 @@ import {
 import { checkGenerationReady } from "./readiness.js";
 import { BoundedStderrBuffer, DEFAULT_MAX_STDERR_BYTES } from "./stderr-buffer.js";
 import {
+  DEFAULT_CPU_TRANSCODE_PROFILE,
   StreamConflictError,
   StreamNotFoundError,
   StreamReadinessError,
   StreamStopError,
   StreamValidationError,
+  TranscodeUnavailableError,
   type ChildProcessLike,
   type Clock,
   type ConfirmedStreamStopEvent,
   type FfmpegHlsManagerOptions,
   type FsHelpers,
   type HlsVariant,
+  type ResolvedTranscodeBackend,
+  type ResolvedTranscodeProfile,
   type RetuneStreamRequest,
   type SpawnFn,
   type StartStreamRequest,
@@ -80,6 +84,8 @@ interface ActiveGeneration {
   tunerId: string;
   channel: string;
   transcodeProfile: TranscodeProfile | null;
+  hwBackend: ResolvedTranscodeBackend;
+  fallbackActive: boolean;
   variants: readonly HlsVariant[];
   state: StreamState;
   generationDir: string;
@@ -120,6 +126,22 @@ function assertNonNegativeInt(name: string, value: number): number {
   return value;
 }
 
+const FALLBACK_HLS_CAPABILITY_URL_RE = /(^|[\s"'=(])\/hls\/[^/\s"'?]+\/[^/\s"'?]+/g;
+const FALLBACK_GENERATION_PATH_RE =
+  /[^\s"'=:;,()]*[/\\]gen-[A-Za-z0-9_-]+(?:[/\\][^\s"'=:;,()]*)?/g;
+const FALLBACK_GENERATION_ID_RE = /\bgen-[A-Za-z0-9_-]+\b/g;
+
+function redactFallbackDiagnostic(text: string, leaseId: string): string {
+  let sanitized = text
+    .replace(FALLBACK_HLS_CAPABILITY_URL_RE, "$1/hls/<REDACTED_LEASE>/<REDACTED_GENERATION>")
+    .replace(FALLBACK_GENERATION_PATH_RE, "<REDACTED_GENERATION_PATH>")
+    .replace(FALLBACK_GENERATION_ID_RE, "<REDACTED_GENERATION_ID>");
+  if (leaseId.length > 0) {
+    sanitized = sanitized.replaceAll(leaseId, "<REDACTED_LEASE_ID>");
+  }
+  return sanitized;
+}
+
 export class FfmpegHlsManager {
   private readonly tunerBaseUrl: string;
   private readonly ffmpegPath: string;
@@ -137,6 +159,12 @@ export class FfmpegHlsManager {
   private readonly randomHex?: () => string;
   private readonly onUnexpectedExit?: (event: UnexpectedStreamExitEvent) => void | Promise<void>;
   private readonly onConfirmedStop?: (event: ConfirmedStreamStopEvent) => void | Promise<void>;
+  private readonly resolveTranscodeProfileFn?: (
+    signal?: AbortSignal,
+  ) => Promise<ResolvedTranscodeProfile>;
+  private resolvedTranscodeProfile: ResolvedTranscodeProfile | null;
+  private transcodeProfilePromise: Promise<ResolvedTranscodeProfile> | null = null;
+  private transcodeProbeAbortController: AbortController | null = null;
 
   private readonly activeLeases = new Map<string, ActiveGeneration>();
   private readonly retiredGenerations = new Map<string, ActiveGeneration>();
@@ -186,6 +214,10 @@ export class FfmpegHlsManager {
     this.randomHex = options.randomHex;
     this.onUnexpectedExit = options.onUnexpectedExit;
     this.onConfirmedStop = options.onConfirmedStop;
+    this.resolveTranscodeProfileFn = options.resolveTranscodeProfile;
+    this.resolvedTranscodeProfile =
+      options.transcodeProfile ??
+      (options.resolveTranscodeProfile ? null : DEFAULT_CPU_TRANSCODE_PROFILE);
 
     // Eagerly validate tunerBaseUrl format at construction time.
     buildTunerStreamUrl({
@@ -194,6 +226,74 @@ export class FfmpegHlsManager {
       channel: "1",
       transcodeProfile: this.defaultTranscodeProfile,
     });
+  }
+
+  getTranscodeProfile(): ResolvedTranscodeProfile | null {
+    const base = this.resolvedTranscodeProfile;
+    if (base === null) {
+      return null;
+    }
+    if (base.active === "cpu" || this.activeLeases.size === 0) {
+      return base;
+    }
+    const activeGenerations = [...this.activeLeases.values()];
+    const anyFallback = activeGenerations.some((record) => record.fallbackActive);
+    if (!anyFallback) {
+      return base;
+    }
+    const allCpu = activeGenerations.every((record) => record.hwBackend === "cpu");
+    if (allCpu) {
+      return {
+        requested: base.requested,
+        active: "cpu",
+        fallbackPolicy: base.fallbackPolicy,
+        fallbackActive: true,
+        ready: base.ready,
+        ...(base.devicePath !== undefined ? { devicePath: base.devicePath } : {}),
+        ...(base.reason !== undefined ? { reason: base.reason } : {}),
+      };
+    }
+    return {
+      ...base,
+      fallbackActive: true,
+    };
+  }
+
+  async ensureTranscodeProfile(): Promise<ResolvedTranscodeProfile> {
+    if (this.resolvedTranscodeProfile !== null) {
+      return this.resolvedTranscodeProfile;
+    }
+    if (!this.resolveTranscodeProfileFn) {
+      this.resolvedTranscodeProfile = DEFAULT_CPU_TRANSCODE_PROFILE;
+      return this.resolvedTranscodeProfile;
+    }
+    if (this.shuttingDown) {
+      throw new StreamConflictError("Stream manager is shutting down.");
+    }
+    if (!this.transcodeProfilePromise) {
+      const abortController = new AbortController();
+      this.transcodeProbeAbortController = abortController;
+      this.transcodeProfilePromise = this.resolveTranscodeProfileFn(abortController.signal)
+        .then((profile) => {
+          if (this.transcodeProbeAbortController === abortController) {
+            this.transcodeProbeAbortController = null;
+          }
+          if (this.shuttingDown || abortController.signal.aborted) {
+            this.transcodeProfilePromise = null;
+            throw new StreamConflictError("Stream manager is shutting down.");
+          }
+          this.resolvedTranscodeProfile = profile;
+          return profile;
+        })
+        .catch((err) => {
+          if (this.transcodeProbeAbortController === abortController) {
+            this.transcodeProbeAbortController = null;
+          }
+          this.transcodeProfilePromise = null;
+          throw err;
+        });
+    }
+    return this.transcodeProfilePromise;
   }
 
   async start(request: StartStreamRequest): Promise<StreamStatus> {
@@ -411,6 +511,12 @@ export class FfmpegHlsManager {
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
 
+    const inFlightProbe = this.transcodeProfilePromise;
+    if (this.transcodeProbeAbortController) {
+      this.transcodeProbeAbortController.abort();
+      this.transcodeProbeAbortController = null;
+    }
+
     for (const record of this.lingeringWatchers.keys()) {
       this.cancelLingeringRetryTimer(record);
     }
@@ -489,6 +595,7 @@ export class FfmpegHlsManager {
       ...unscheduledRetiredDirs.map(async (dirPath) => {
         await this.removeDirectorySafe(dirPath);
       }),
+      ...(inFlightProbe ? [inFlightProbe.catch(() => undefined)] : []),
     ]);
 
     const firstFailure = stopResults.find(
@@ -516,9 +623,67 @@ export class FfmpegHlsManager {
     return false;
   }
 
+  private hasStoppingGenerationForTuner(tunerId: string): boolean {
+    for (const record of this.stoppingGenerations) {
+      if (record.tunerId === tunerId) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private async launchGeneration(
     leaseId: string,
     request: StartStreamRequest,
+  ): Promise<ActiveGeneration> {
+    const resolvedProfile = await this.ensureTranscodeProfile();
+    if (!resolvedProfile.ready) {
+      throw new TranscodeUnavailableError(
+        `Hardware transcoding backend (${resolvedProfile.requested}) is unavailable.`,
+        resolvedProfile.requested,
+        resolvedProfile.reason ?? "probe_failed",
+      );
+    }
+
+    try {
+      return await this.launchGenerationAttempt(leaseId, request, resolvedProfile);
+    } catch (err) {
+      const canFallbackToCpu =
+        resolvedProfile.active !== "cpu" &&
+        resolvedProfile.fallbackPolicy === "cpu" &&
+        err instanceof StreamReadinessError &&
+        !this.shuttingDown &&
+        !this.hasStoppingGenerationForTuner(request.tunerId);
+
+      if (!canFallbackToCpu) {
+        throw err;
+      }
+
+      const cpuFallbackProfile: ResolvedTranscodeProfile = {
+        requested: resolvedProfile.requested,
+        active: "cpu",
+        fallbackPolicy: resolvedProfile.fallbackPolicy,
+        fallbackActive: true,
+        ready: true,
+        devicePath: resolvedProfile.devicePath,
+        reason: resolvedProfile.reason,
+      };
+      this.logger.warn("hardware transcode failed before readiness; retrying with cpu fallback", {
+        leaseId,
+        tunerId: request.tunerId,
+        channel: request.channel,
+        failedBackend: resolvedProfile.active,
+        error: redactFallbackDiagnostic(err.message, leaseId),
+        stderrTail: redactFallbackDiagnostic(err.stderrTail, leaseId),
+      });
+      return this.launchGenerationAttempt(leaseId, request, cpuFallbackProfile);
+    }
+  }
+
+  private async launchGenerationAttempt(
+    leaseId: string,
+    request: StartStreamRequest,
+    resolvedTranscodeProfile: ResolvedTranscodeProfile,
   ): Promise<ActiveGeneration> {
     const effectiveProfile =
       request.transcodeProfile === undefined
@@ -542,6 +707,13 @@ export class FfmpegHlsManager {
     });
     const generationDir = resolveGenerationDir(this.hlsOutputRoot, generationId);
 
+    const args = buildFfmpegHlsArgs({
+      streamUrl,
+      generationDir,
+      variants,
+      transcodeProfile: resolvedTranscodeProfile,
+    });
+
     await this.fsHelpers.mkdir(generationDir, { recursive: true, mode: 0o770 });
     for (const variant of variants) {
       await this.fsHelpers.mkdir(path.join(generationDir, variant), {
@@ -555,7 +727,6 @@ export class FfmpegHlsManager {
       throw new StreamConflictError("Stream manager is shutting down.");
     }
 
-    const args = buildFfmpegHlsArgs({ streamUrl, generationDir, variants });
     const redactContext = { streamUrl, tunerHost };
     const stderrBuffer = new BoundedStderrBuffer(this.maxStderrBytes, redactContext);
 
@@ -565,6 +736,8 @@ export class FfmpegHlsManager {
       tunerId: request.tunerId,
       channel: request.channel,
       transcodeProfile,
+      hwBackend: resolvedTranscodeProfile.active,
+      fallbackActive: resolvedTranscodeProfile.fallbackActive,
       variants,
     });
 
@@ -591,6 +764,8 @@ export class FfmpegHlsManager {
       tunerId: request.tunerId,
       channel: request.channel,
       transcodeProfile,
+      hwBackend: resolvedTranscodeProfile.active,
+      fallbackActive: resolvedTranscodeProfile.fallbackActive,
       variants,
       state: "starting",
       generationDir,

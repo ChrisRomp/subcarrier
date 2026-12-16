@@ -21,6 +21,9 @@ import {
 import {
   createFfmpegHlsManager,
   createFfmpegStreamDriver,
+  probeTranscodeCapabilities,
+  type ResolvedTranscodeProfile,
+  type StreamLogger,
   type StreamStatus,
 } from "./streaming/index.js";
 
@@ -173,7 +176,14 @@ export interface AppRuntime {
   readonly streamManager: StreamManagerLike;
   readonly heartbeatIntervalMs: number;
   readonly defaultChannelFilter: DefaultChannelFilter;
+  init?(): Promise<ResolvedTranscodeProfile>;
+  getTranscodeProfile?(): ResolvedTranscodeProfile | null;
   close(): Promise<void>;
+}
+
+export interface CreateRuntimeOptions {
+  probeTranscode?: typeof probeTranscodeCapabilities;
+  logger?: StreamLogger;
 }
 
 export function parseTrustProxy(raw: string | undefined): TrustProxyConfig {
@@ -199,7 +209,11 @@ export function parseTrustProxy(raw: string | undefined): TrustProxyConfig {
   return trimmed;
 }
 
-export function createRuntime(config: AppConfig): AppRuntime {
+export function createRuntime(
+  config: AppConfig,
+  options: CreateRuntimeOptions = {},
+): AppRuntime {
+  const probeTranscode = options.probeTranscode ?? probeTranscodeCapabilities;
   const hdhrClient: HdhrClient = createHdhrClient({
     baseUrl: config.hdhomerunUrl,
     apiBaseUrl: config.hdhrApiBaseUrl,
@@ -219,7 +233,16 @@ export function createRuntime(config: AppConfig): AppRuntime {
     ffmpegPath: config.ffmpegBin,
     hlsOutputRoot: config.hlsRoot,
     defaultTranscodeProfile: config.hdhrTranscodeProfile,
+    resolveTranscodeProfile: (signal) =>
+      probeTranscode({
+        ffmpegPath: config.ffmpegBin,
+        mode: config.transcodeHwAccel,
+        fallbackPolicy: config.transcodeHwFallback,
+        devicePath: config.transcodeHwDevice,
+        ...(signal ? { signal } : {}),
+      }),
     readinessTimeoutMs: config.streamOpenTimeoutMs,
+    ...(options.logger ? { logger: options.logger } : {}),
     onUnexpectedExit: (event) =>
       brokerRef.current?.handleStreamExit(event.leaseId, event.generationId),
     onConfirmedStop: (event) =>
@@ -255,6 +278,13 @@ export function createRuntime(config: AppConfig): AppRuntime {
     streamManager,
     heartbeatIntervalMs: config.streamHeartbeatIntervalMs,
     defaultChannelFilter: config.defaultChannelFilter,
+    async init(): Promise<ResolvedTranscodeProfile> {
+      await streamManager.ensureTranscodeProfile();
+      return streamManager.getTranscodeProfile()!;
+    },
+    getTranscodeProfile(): ResolvedTranscodeProfile | null {
+      return streamManager.getTranscodeProfile();
+    },
     close(): Promise<void> {
       if (!closePromise) {
         closePromise = (async () => {
@@ -269,11 +299,12 @@ export function createRuntime(config: AppConfig): AppRuntime {
 
 export function createRuntimeFromEnv(
   env: NodeJS.ProcessEnv = process.env,
+  options: CreateRuntimeOptions = {},
 ): AppRuntime | null {
   const rawUrl = env.HDHOMERUN_URL;
   if (rawUrl === undefined || rawUrl.trim().length === 0) {
     return null;
   }
   const config = loadAppConfig(env);
-  return createRuntime(config);
+  return createRuntime(config, options);
 }

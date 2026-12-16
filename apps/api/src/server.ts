@@ -10,6 +10,7 @@ import {
   parseTrustProxySecret,
   type AppRuntime,
 } from "./runtime.js";
+import type { StreamLogger } from "./streaming/index.js";
 
 const SHUTDOWN_SIGNALS = ["SIGTERM", "SIGINT"] as const;
 
@@ -40,6 +41,101 @@ function isAppRuntime(
     "hdhrClient" in runtime &&
     "streamManager" in runtime
   );
+}
+
+const STREAM_LOG_SENSITIVE_KEYS = new Set([
+  "leaseId",
+  "generationId",
+  "previousGenerationId",
+  "dirPath",
+  "generationDir",
+  "masterPlaylistPath",
+]);
+
+const STREAM_LOG_HLS_CAPABILITY_URL_RE = /(^|[\s"'=(])\/hls\/[^/\s"'?]+\/[^/\s"'?]+/g;
+const STREAM_LOG_GENERATION_PATH_RE =
+  /[^\s"'=:;,()]*[/\\]gen-[A-Za-z0-9_-]+(?:[/\\][^\s"'=:;,()]*)?/g;
+const STREAM_LOG_GENERATION_ID_RE = /\bgen-[A-Za-z0-9_-]+\b/g;
+
+function sanitizeStreamLogString(value: string): string {
+  return value
+    .replace(STREAM_LOG_HLS_CAPABILITY_URL_RE, "$1/hls/<REDACTED_LEASE>/<REDACTED_GENERATION>")
+    .replace(STREAM_LOG_GENERATION_PATH_RE, "<REDACTED_GENERATION_PATH>")
+    .replace(STREAM_LOG_GENERATION_ID_RE, "<REDACTED_GENERATION_ID>");
+}
+
+function sanitizeStreamLogValue(value: unknown): unknown {
+  if (typeof value === "string") {
+    return sanitizeStreamLogString(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeStreamLogValue(item));
+  }
+  if (value !== null && typeof value === "object") {
+    return sanitizeStreamLogMeta(value as Record<string, unknown>);
+  }
+  return value;
+}
+
+function sanitizeStreamLogMeta(
+  meta: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!meta) {
+    return undefined;
+  }
+  const filtered: Record<string, unknown> = {};
+  let hasKeys = false;
+  for (const [key, value] of Object.entries(meta)) {
+    if (STREAM_LOG_SENSITIVE_KEYS.has(key)) {
+      continue;
+    }
+    filtered[key] = sanitizeStreamLogValue(value);
+    hasKeys = true;
+  }
+  return hasKeys ? filtered : undefined;
+}
+
+export function createFastifyStreamLogger(
+  getApp: () => FastifyInstance | undefined,
+): StreamLogger {
+  return {
+    info(message, meta) {
+      const target = getApp();
+      if (!target) {
+        return;
+      }
+      const safeMeta = sanitizeStreamLogMeta(meta);
+      if (safeMeta) {
+        target.log.info(safeMeta, message);
+      } else {
+        target.log.info(message);
+      }
+    },
+    warn(message, meta) {
+      const target = getApp();
+      if (!target) {
+        return;
+      }
+      const safeMeta = sanitizeStreamLogMeta(meta);
+      if (safeMeta) {
+        target.log.warn(safeMeta, message);
+      } else {
+        target.log.warn(message);
+      }
+    },
+    error(message, meta) {
+      const target = getApp();
+      if (!target) {
+        return;
+      }
+      const safeMeta = sanitizeStreamLogMeta(meta);
+      if (safeMeta) {
+        target.log.error(safeMeta, message);
+      } else {
+        target.log.error(message);
+      }
+    },
+  };
 }
 
 function reportError(
@@ -75,6 +171,7 @@ export async function startServer(
   };
 
   let closing = false;
+  let shutdownPromise: Promise<void> | null = null;
   const detachSignals = () => {
     for (const signal of SHUTDOWN_SIGNALS) {
       signalTarget.off(signal, onShutdownSignal);
@@ -87,7 +184,7 @@ export async function startServer(
     closing = true;
     detachSignals();
     const targetApp = app;
-    void (async () => {
+    shutdownPromise = (async () => {
       try {
         if (targetApp) {
           await targetApp.close();
@@ -108,7 +205,9 @@ export async function startServer(
         runtime = options.runtime;
         appRuntime = isAppRuntime(options.runtime) ? options.runtime : null;
       } else {
-        const createdRuntime = createRuntimeFromEnv(env);
+        const createdRuntime = createRuntimeFromEnv(env, {
+          logger: createFastifyStreamLogger(() => app),
+        });
         runtime = createdRuntime;
         appRuntime = createdRuntime;
       }
@@ -138,12 +237,57 @@ export async function startServer(
       }
     });
 
-    await app.listen({ host, port });
     for (const signal of SHUTDOWN_SIGNALS) {
       signalTarget.on(signal, onShutdownSignal);
     }
+
+    if (isAppRuntime(runtime) && runtime.init) {
+      const transcodeProfile = await runtime.init();
+      if (closing) {
+        await shutdownPromise;
+        return undefined;
+      }
+      const logFields = {
+        requested: transcodeProfile.requested,
+        active: transcodeProfile.active,
+        fallbackActive: transcodeProfile.fallbackActive,
+        ready: transcodeProfile.ready,
+        ...(transcodeProfile.vaapi ? { vaapi: transcodeProfile.vaapi } : {}),
+        ...(transcodeProfile.qsv ? { qsv: transcodeProfile.qsv } : {}),
+        ...(transcodeProfile.reason ? { reason: transcodeProfile.reason } : {}),
+        ...(transcodeProfile.diagnostic ? { diagnostic: transcodeProfile.diagnostic } : {}),
+      };
+      if (!transcodeProfile.ready) {
+        app.log.error(
+          { transcode: logFields },
+          "hardware transcode unavailable; readiness will report 503",
+        );
+      } else if (transcodeProfile.fallbackActive) {
+        app.log.warn(
+          { transcode: logFields },
+          "hardware transcode unavailable; fell back to cpu",
+        );
+      } else {
+        app.log.info({ transcode: logFields }, "transcode backend initialized");
+      }
+    }
+
+    if (closing) {
+      await shutdownPromise;
+      return undefined;
+    }
+
+    await app.listen({ host, port });
+    if (closing) {
+      await shutdownPromise;
+      return undefined;
+    }
     return app;
   } catch (error) {
+    if (closing) {
+      await shutdownPromise;
+      return undefined;
+    }
     reportError(app, env, error);
     detachSignals();
     if (app) {

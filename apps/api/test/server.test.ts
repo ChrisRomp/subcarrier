@@ -2,7 +2,9 @@ import { EventEmitter } from "node:events";
 import { createServer } from "node:net";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "../src/app.js";
-import { startServer } from "../src/server.js";
+import { loadAppConfig } from "../src/config.js";
+import { createRuntime } from "../src/runtime.js";
+import { createFastifyStreamLogger, startServer } from "../src/server.js";
 
 async function getFreePort(): Promise<number> {
   return await new Promise((resolve, reject) => {
@@ -285,5 +287,185 @@ describe("startServer", () => {
     expect(consoleErrorSpy).toHaveBeenCalledTimes(1);
     expect(String(consoleErrorSpy.mock.calls[0]?.[0])).toMatch(/TRUST_PROXY/i);
     expect(process.exitCode).toBe(1);
+  });
+
+  it("initializes runtime transcode probe on startup, logs without device path, and serves live=200 ready=503 when unready", async () => {
+    const port = await getFreePort();
+    const signalTarget = new EventEmitter();
+    const probeTranscode = vi.fn(async () => ({
+      requested: "vaapi" as const,
+      active: "vaapi" as const,
+      fallbackPolicy: "fail" as const,
+      fallbackActive: false,
+      ready: false,
+      devicePath: "/dev/dri/renderD128",
+      reason: "device_unavailable" as const,
+      diagnostic: "render node missing",
+    }));
+
+    const config = loadAppConfig({
+      HDHOMERUN_URL: "http://192.168.50.10",
+      TRANSCODE_HW_ACCEL: "vaapi",
+    });
+    const runtime = createRuntime(config, { probeTranscode });
+    const app = buildApp({ runtime });
+    const errorLogSpy = vi.spyOn(app.log, "error");
+
+    const started = await startServer({
+      app,
+      runtime,
+      env: { HOST: "127.0.0.1", PORT: String(port), NODE_ENV: "test" },
+      signalTarget,
+    });
+
+    expect(started).toBe(app);
+    expect(probeTranscode).toHaveBeenCalledTimes(1);
+    expect(errorLogSpy).toHaveBeenCalledTimes(1);
+    const loggedPayload = JSON.stringify(errorLogSpy.mock.calls[0]);
+    expect(loggedPayload).toContain("vaapi");
+    expect(loggedPayload).not.toContain("/dev/dri/renderD128");
+
+    try {
+      const live = await app.inject({ method: "GET", url: "/api/health/live" });
+      expect(live.statusCode).toBe(200);
+
+      const ready = await app.inject({ method: "GET", url: "/api/health/ready" });
+      expect(ready.statusCode).toBe(503);
+      expect(ready.json()).toEqual({
+        status: "not_ready",
+        service: "subcarrier",
+        reason: "transcode_unavailable",
+        transcode: {
+          requested: "vaapi",
+          active: "vaapi",
+          fallbackActive: false,
+        },
+      });
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("aborts in-flight hardware probe and skips listen when SIGTERM arrives during runtime.init()", async () => {
+    const port = await getFreePort();
+    const signalTarget = new EventEmitter();
+    let probeStarted!: () => void;
+    const probeStartedPromise = new Promise<void>((resolve) => {
+      probeStarted = resolve;
+    });
+    let observedAbort = false;
+
+    const probeTranscode = vi.fn(
+      async (input: { signal?: AbortSignal }) =>
+        await new Promise<{
+          requested: "vaapi";
+          active: "vaapi";
+          fallbackPolicy: "fail";
+          fallbackActive: false;
+          ready: false;
+          reason: "probe_failed";
+          diagnostic: string;
+        }>((resolve) => {
+          probeStarted();
+          input.signal?.addEventListener(
+            "abort",
+            () => {
+              observedAbort = true;
+              resolve({
+                requested: "vaapi",
+                active: "vaapi",
+                fallbackPolicy: "fail",
+                fallbackActive: false,
+                ready: false,
+                reason: "probe_failed",
+                diagnostic: "aborted",
+              });
+            },
+            { once: true },
+          );
+        }),
+    );
+
+    const config = loadAppConfig({
+      HDHOMERUN_URL: "http://192.168.50.10",
+      TRANSCODE_HW_ACCEL: "vaapi",
+    });
+    const runtime = createRuntime(config, { probeTranscode });
+    const app = buildApp({ runtime });
+    const listenSpy = vi.spyOn(app, "listen");
+
+    const startPromise = startServer({
+      app,
+      runtime,
+      env: { HOST: "127.0.0.1", PORT: String(port), NODE_ENV: "test" },
+      signalTarget,
+    });
+
+    await probeStartedPromise;
+    expect(signalTarget.listenerCount("SIGTERM")).toBe(1);
+    expect(signalTarget.listenerCount("SIGINT")).toBe(1);
+
+    signalTarget.emit("SIGTERM");
+    const started = await startPromise;
+
+    expect(started).toBeUndefined();
+    expect(observedAbort).toBe(true);
+    expect(listenSpy).not.toHaveBeenCalled();
+    expect(signalTarget.listenerCount("SIGTERM")).toBe(0);
+    expect(signalTarget.listenerCount("SIGINT")).toBe(0);
+    expect(process.exitCode).toBeUndefined();
+  });
+
+  it("forwards StreamLogger calls to Fastify app.log once app is created", async () => {
+    const appRef: { current: ReturnType<typeof buildApp> | undefined } = { current: undefined };
+    const streamLogger = createFastifyStreamLogger(() => appRef.current);
+
+    // Safe no-op before Fastify instance exists
+    streamLogger.info("before-init");
+    streamLogger.warn("before-init-warn", { failedBackend: "vaapi" });
+    streamLogger.error("before-init-err");
+
+    const targetApp = buildApp();
+    appRef.current = targetApp;
+    try {
+      const infoSpy = vi.spyOn(targetApp.log, "info");
+      const warnSpy = vi.spyOn(targetApp.log, "warn");
+      const errorSpy = vi.spyOn(targetApp.log, "error");
+
+      streamLogger.info("stream retuned", {
+        leaseId: "lease-secret-1",
+        generationId: "gen-secret-2",
+        previousGenerationId: "gen-secret-1",
+        dirPath: "/tmp/hls/gen-secret-1",
+        tunerId: "tuner0",
+        channel: "5.1",
+      });
+      streamLogger.warn("hardware transcode failed before readiness; retrying with cpu fallback", {
+        leaseId: "lease-secret-1",
+        failedBackend: "vaapi",
+        error: "FFmpeg exited before HLS readiness (generation=gen-secret-2, code=1, signal=null).",
+        stderrTail:
+          "VA-API encode failed writing /tmp/subcarrier/hls/gen-secret-2/720p/seg_00001.ts for /hls/lease-secret-1/gen-secret-2/master.m3u8",
+      });
+      streamLogger.error("stream stopped unexpectedly");
+
+      expect(infoSpy).toHaveBeenCalledWith(
+        { tunerId: "tuner0", channel: "5.1" },
+        "stream retuned",
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        {
+          failedBackend: "vaapi",
+          error:
+            "FFmpeg exited before HLS readiness (generation=<REDACTED_GENERATION_ID>, code=1, signal=null).",
+          stderrTail:
+            "VA-API encode failed writing <REDACTED_GENERATION_PATH> for /hls/<REDACTED_LEASE>/<REDACTED_GENERATION>/master.m3u8",
+        },
+        "hardware transcode failed before readiness; retrying with cpu fallback",
+      );
+      expect(errorSpy).toHaveBeenCalledWith("stream stopped unexpectedly");
+    } finally {
+      await targetApp.close();
+    }
   });
 });

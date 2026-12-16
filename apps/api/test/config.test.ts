@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { loadAppConfig, loadServerConfig } from "../src/config.js";
+import {
+  DEFAULT_TRANSCODE_HW_DEVICE,
+  TRANSCODE_HW_ACCEL_MODES,
+  TRANSCODE_HW_FALLBACK_POLICIES,
+  loadAppConfig,
+  loadServerConfig,
+} from "../src/config.js";
 import { HDHR_TRANSCODE_PROFILES } from "../src/sessions/types.js";
 
 describe("server configuration", () => {
@@ -41,6 +47,9 @@ describe("app runtime configuration", () => {
       streamIdleGraceMs: 5_000,
       hdhrTranscodeProfile: "none",
       ffmpegBin: "ffmpeg",
+      transcodeHwAccel: "cpu",
+      transcodeHwFallback: "cpu",
+      transcodeHwDevice: DEFAULT_TRANSCODE_HW_DEVICE,
     });
   });
 
@@ -61,6 +70,9 @@ describe("app runtime configuration", () => {
       STREAM_IDLE_GRACE_MS: "2500",
       HDHR_TRANSCODE_PROFILE: "mobile",
       FFMPEG_BIN: "/usr/local/bin/ffmpeg",
+      TRANSCODE_HW_ACCEL: "vaapi",
+      TRANSCODE_HW_FALLBACK: "cpu",
+      TRANSCODE_HW_DEVICE: "/dev/dri/renderD129",
     });
 
     expect(config).toEqual({
@@ -79,6 +91,9 @@ describe("app runtime configuration", () => {
       streamIdleGraceMs: 2_500,
       hdhrTranscodeProfile: "mobile",
       ffmpegBin: "/usr/local/bin/ffmpeg",
+      transcodeHwAccel: "vaapi",
+      transcodeHwFallback: "cpu",
+      transcodeHwDevice: "/dev/dri/renderD129",
     });
   });
 
@@ -254,6 +269,85 @@ describe("app runtime configuration", () => {
           DEFAULT_CHANNEL_FILTER: bad,
         }),
       ).toThrow(/DEFAULT_CHANNEL_FILTER/i);
+    }
+  });
+
+  it("derives default TRANSCODE_HW_FALLBACK per TRANSCODE_HW_ACCEL mode and allows overrides", () => {
+    for (const mode of TRANSCODE_HW_ACCEL_MODES) {
+      const cfg = loadAppConfig({
+        HDHOMERUN_URL: "http://hdhr.example.test",
+        TRANSCODE_HW_ACCEL: mode,
+      });
+      expect(cfg.transcodeHwAccel).toBe(mode);
+      expect(cfg.transcodeHwFallback).toBe(mode === "cpu" || mode === "auto" ? "cpu" : "fail");
+    }
+
+    // Empty env values (e.g., Compose `${VAR:-}`) fall back to mode defaults.
+    const emptyCompose = loadAppConfig({
+      HDHOMERUN_URL: "http://hdhr.example.test",
+      TRANSCODE_HW_ACCEL: "qsv",
+      TRANSCODE_HW_FALLBACK: "",
+      TRANSCODE_HW_DEVICE: "",
+    });
+    expect(emptyCompose.transcodeHwAccel).toBe("qsv");
+    expect(emptyCompose.transcodeHwFallback).toBe("fail");
+    expect(emptyCompose.transcodeHwDevice).toBe(DEFAULT_TRANSCODE_HW_DEVICE);
+
+    for (const policy of TRANSCODE_HW_FALLBACK_POLICIES) {
+      const cfg = loadAppConfig({
+        HDHOMERUN_URL: "http://hdhr.example.test",
+        TRANSCODE_HW_ACCEL: "auto",
+        TRANSCODE_HW_FALLBACK: policy,
+      });
+      expect(cfg.transcodeHwFallback).toBe(policy);
+    }
+
+    for (const badMode of ["gpu", "VAAPI", "videotoolbox", "   "]) {
+      expect(() =>
+        loadAppConfig({
+          HDHOMERUN_URL: "http://hdhr.example.test",
+          TRANSCODE_HW_ACCEL: badMode,
+        }),
+      ).toThrow(/TRANSCODE_HW_ACCEL/i);
+    }
+
+    for (const badFallback of ["none", "warn", "CPU", "   "]) {
+      expect(() =>
+        loadAppConfig({
+          HDHOMERUN_URL: "http://hdhr.example.test",
+          TRANSCODE_HW_FALLBACK: badFallback,
+        }),
+      ).toThrow(/TRANSCODE_HW_FALLBACK/i);
+    }
+  });
+
+  it("validates TRANSCODE_HW_DEVICE as a safe /dev/ path without traversal or option delimiters", () => {
+    expect(
+      loadAppConfig({
+        HDHOMERUN_URL: "http://hdhr.example.test",
+        TRANSCODE_HW_DEVICE: "/dev/dri/renderD129",
+      }).transcodeHwDevice,
+    ).toBe("/dev/dri/renderD129");
+
+    const badDevices = [
+      "/tmp/renderD128",
+      "renderD128",
+      "/dev/dri/../etc/passwd",
+      "/dev/dri/./renderD128",
+      "/dev/dri/renderD128,driver=iHD",
+      "/dev/dri/renderD128:foo",
+      "/dev/dri/render D128",
+      "/dev/",
+      "/dev/dri//renderD128",
+      "   ",
+    ];
+    for (const badDevice of badDevices) {
+      expect(() =>
+        loadAppConfig({
+          HDHOMERUN_URL: "http://hdhr.example.test",
+          TRANSCODE_HW_DEVICE: badDevice,
+        }),
+      ).toThrow(/TRANSCODE_HW_DEVICE/i);
     }
   });
 });

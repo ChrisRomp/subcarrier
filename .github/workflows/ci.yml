@@ -78,6 +78,35 @@ jobs:
           provenance: false
           cache-from: type=gha,scope=subcarrier-container-pr
           cache-to: type=gha,mode=max,scope=subcarrier-container-pr
+      - name: Load linux/amd64 image for capability smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: subcarrier:ci-amd64
+          build-args: APP_VERSION=${{ needs.verify.outputs.app-version }}
+          provenance: false
+          cache-from: type=gha,scope=subcarrier-container-pr
+      - name: Verify hardware transcoding packages, FFmpeg capabilities, and non-root user
+        shell: bash
+        run: |
+          docker run --rm --platform linux/amd64 --entrypoint sh subcarrier:ci-amd64 -c '
+            set -eu
+            id | grep -q "uid=1000(node)"
+            command -v vainfo >/dev/null
+            encoders="$(ffmpeg -hide_banner -encoders)"
+            for enc in h264_vaapi h264_qsv h264_nvenc; do
+              echo "$encoders" | grep -q "$enc"
+            done
+            filters="$(ffmpeg -hide_banner -filters)"
+            for flt in scale_vaapi scale_qsv scale_cuda; do
+              echo "$filters" | grep -q "$flt"
+            done
+            for pkg in intel-media-va-driver-non-free i965-va-driver-shaders libmfx1 libmfx-gen1.2 mesa-va-drivers vainfo; do
+              dpkg -s "$pkg" | grep -q "^Status: install ok installed$"
+            done
+          '
 
   container-main:
     name: Publish immutable ghcr.io/chrisromp/subcarrier:sha-${{ github.sha }}
