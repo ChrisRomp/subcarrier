@@ -80,6 +80,9 @@ The other runtime settings are optional and normally keep their defaults:
 | `STREAM_IDLE_TIMEOUT_MS` | `30000` | Viewer expiry; must be greater than the heartbeat interval. |
 | `STREAM_IDLE_GRACE_MS` | `5000` | Delay before the last viewer's idle tuner is released. |
 | `FFMPEG_BIN` | `ffmpeg` | FFmpeg executable path/name. |
+| `TRANSCODE_HW_ACCEL` | `cpu` | FFmpeg video transcode backend: `cpu`, `auto`, `vaapi`, `qsv`, or `nvenc`. |
+| `TRANSCODE_HW_FALLBACK` | `cpu` (`cpu`/`auto`), `fail` (explicit HW) | Behavior when hardware transcoding is unavailable: `cpu` or `fail`. |
+| `TRANSCODE_HW_DEVICE` | `/dev/dri/renderD128` | Linux DRM render node path for `vaapi` and `qsv` modes. |
 
 Only `HDHOMERUN_URL` is required for live-TV operation. Omitted optional values use the defaults above.
 
@@ -91,9 +94,44 @@ Only `HDHOMERUN_URL` is required for live-TV operation. Omitted optional values 
 Subcarrier supports two possible stages of transcoding:
 
 1. **HDHomeRun device-side:** If `HDHR_TRANSCODE_PROFILE` is set to a supported EXTEND profile such as `mobile`, the tuner returns H.264 at that profile. This reduces the app host's decode/transcode workload but does not eliminate FFmpeg processing; Subcarrier still packages and produces the browser HLS stream.
-2. **App-host FFmpeg:** FFmpeg converts the incoming stream to browser-compatible H.264 plus stereo AAC and encodes only the selected playback quality (`720p`, `540p`, or `360p`, defaulting to `720p`) per active stream to keep host CPU load low. When the session controller changes quality, the active stream is retuned to that variant. The current container command uses CPU software encoding (`libx264`) and does not select a GPU encoder.
+2. **App-host FFmpeg:** FFmpeg converts the incoming stream to browser-compatible H.264 plus stereo AAC and encodes only the selected playback quality (`720p`, `540p`, or `360p`, defaulting to `720p`) per active stream. When the session controller changes quality, the active stream is retuned to that variant.
 
-Intel Quick Sync, VA-API, NVENC, and other hardware encoders are **not enabled by the current implementation**. A compatible deployment could expose a Linux GPU device such as `/dev/dri/renderD128` to the container, but access to the device alone is not sufficient: the runtime image, FFmpeg build, encoder selection, scaling path, device permissions, and hardware error fallback would all need implementation and testing. Do not add a GPU device binding expecting it to activate automatically.
+By default (`TRANSCODE_HW_ACCEL=cpu`), Subcarrier uses software `libx264` encoding so deployments without GPU passthrough (such as macOS Docker VMs or CPU-only servers) work out of the box.
+
+On Linux hosts with a supported GPU, you can opt into hardware acceleration with `TRANSCODE_HW_ACCEL`:
+
+- `vaapi`: Linux VA-API (`h264_vaapi` + `scale_vaapi`) for Intel (`iHD`/`i965`) and AMD (`Mesa`) GPUs via `/dev/dri/renderD128`. Startup probing automatically negotiates low-power (`-low_power 1`) and rate-control (`VBR` vs `CQP`) modes so hosts without Intel HuC firmware still work.
+- `qsv`: Intel Quick Sync Video (`h264_qsv` + `scale_qsv`), derived from VA-API on `linux/amd64`.
+- `nvenc`: NVIDIA NVENC (`h264_nvenc` + `scale_cuda`) with the NVIDIA Container Toolkit.
+- `auto`: Probes `vaapi`, `qsv`, then `nvenc` at startup and falls back to `cpu` if none succeed.
+
+### Enabling VA-API / Quick Sync with Docker Compose
+
+Subcarrier runs as the non-root `node` user inside the container, so pass both the render device and its host group ID using `compose.hwaccel.example.yaml`:
+
+```sh
+RENDER_GID=$(stat -c '%g' /dev/dri/renderD128) \
+TRANSCODE_HW_ACCEL=vaapi \
+docker compose -f compose.yaml -f compose.hwaccel.example.yaml up -d
+```
+
+For NVIDIA GPUs, see the commented NVIDIA Container Toolkit section in `compose.hwaccel.example.yaml` and set `TRANSCODE_HW_ACCEL=nvenc`.
+
+### Fallback vs fail-fast behavior
+
+- Explicit hardware modes (`vaapi`, `qsv`, `nvenc`) default to `TRANSCODE_HW_FALLBACK=fail`: if the startup probe fails, `/api/health/live` stays `200`, `/api/health/ready` returns `503` (`reason: "transcode_unavailable"`), and `/api/watch` returns `503` rather than silently pegging the CPU.
+- `auto` defaults to `TRANSCODE_HW_FALLBACK=cpu`: if no GPU backend passes the startup probe, or if a hardware FFmpeg launch fails before HLS readiness, Subcarrier falls back to `libx264` and logs a warning.
+- Set `TRANSCODE_HW_FALLBACK=cpu` or `TRANSCODE_HW_FALLBACK=fail` explicitly to override the default for any mode.
+
+### Verifying hardware acceleration
+
+- **Startup logs:** Subcarrier logs the resolved backend (`requested`, `active`, `fallbackActive`, `ready`, and negotiated VA-API/QSV flags) before binding HTTP.
+- **Readiness endpoint:** `GET /api/health/ready` includes `transcode: { requested, active, fallbackActive }`.
+- **Container driver check (VA-API/QSV):**
+
+```sh
+docker compose exec subcarrier vainfo --display drm --device /dev/dri/renderD128
+```
 
 ## Run with Docker Compose
 

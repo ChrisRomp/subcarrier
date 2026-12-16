@@ -9,6 +9,9 @@ services:
       PORT: "8080"
       HDHOMERUN_URL: "${HDHOMERUN_URL:-}"
       HDHR_TRANSCODE_PROFILE: "${HDHR_TRANSCODE_PROFILE:-none}"
+      TRANSCODE_HW_ACCEL: "${TRANSCODE_HW_ACCEL:-cpu}"
+      TRANSCODE_HW_FALLBACK: "${TRANSCODE_HW_FALLBACK:-}"
+      TRANSCODE_HW_DEVICE: "${TRANSCODE_HW_DEVICE:-/dev/dri/renderD128}"
       FAVORITE_CHANNELS: "${FAVORITE_CHANNELS:-}"
       DEFAULT_CHANNEL_FILTER: "${DEFAULT_CHANNEL_FILTER:-favorites}"
       # One trusted forwarding hop is the safe default. Multi-hop requires

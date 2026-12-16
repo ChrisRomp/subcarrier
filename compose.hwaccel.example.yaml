@@ -1,0 +1,37 @@
+# Example Docker Compose override for Linux hardware-accelerated transcoding.
+#
+# Usage (Intel/AMD VA-API or Intel Quick Sync):
+#   RENDER_GID=$(stat -c '%g' /dev/dri/renderD128) \
+#   TRANSCODE_HW_ACCEL=vaapi \
+#   docker compose -f compose.yaml -f compose.hwaccel.example.yaml up -d
+#
+# Set TRANSCODE_HW_ACCEL to one of:
+#   vaapi  - Intel (iHD/i965) or AMD (Mesa) VA-API via /dev/dri/renderD128
+#   qsv    - Intel Quick Sync Video derived from VA-API
+#   auto   - Probe vaapi -> qsv -> nvenc and fall back to cpu if none work
+#   nvenc  - NVIDIA NVENC (see the commented NVIDIA section below)
+#
+# By default, explicit backends (vaapi, qsv, nvenc) fail readiness (503) if the
+# GPU cannot encode, while auto falls back to cpu. Override with:
+#   TRANSCODE_HW_FALLBACK=cpu   (fall back to libx264 on probe/startup failure)
+#   TRANSCODE_HW_FALLBACK=fail  (fail readiness instead of falling back)
+
+services:
+  subcarrier:
+    devices:
+      - "${TRANSCODE_HW_DEVICE:-/dev/dri/renderD128}:${TRANSCODE_HW_DEVICE:-/dev/dri/renderD128}"
+    group_add:
+      - "${RENDER_GID:?Set RENDER_GID to the host render device GID (stat -c '%g' /dev/dri/renderD128)}"
+
+    # --- NVIDIA NVENC (requires NVIDIA Container Toolkit on the Docker host) ---
+    # Replace the `devices` and `group_add` blocks above with:
+    # environment:
+    #   TRANSCODE_HW_ACCEL: "${TRANSCODE_HW_ACCEL:-nvenc}"
+    #   NVIDIA_DRIVER_CAPABILITIES: compute,video,utility
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu, video]
