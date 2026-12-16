@@ -3,11 +3,15 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*.*.*']
   pull_request:
     branches: [main]
 
 permissions:
   contents: read
+
+env:
+  IMAGE_NAME: ghcr.io/chrisromp/subcarrier
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -34,12 +38,29 @@ jobs:
         id: package-version
         shell: bash
         run: |
+          set -euo pipefail
           version="$(node -p "require('./package.json').version")"
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
             echo "Invalid package version: $version" >&2
             exit 1
           fi
           printf 'value=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Validate release tag
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        shell: bash
+        env:
+          APP_VERSION: ${{ steps.package-version.outputs.value }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$ ]] || [[ "${#GITHUB_REF_NAME}" -gt 128 ]]; then
+            echo "Invalid release tag format: $GITHUB_REF_NAME (expected vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-prerelease)" >&2
+            exit 1
+          fi
+          expected_tag="v${APP_VERSION}"
+          if [[ "$GITHUB_REF_NAME" != "$expected_tag" ]]; then
+            echo "Release tag $GITHUB_REF_NAME does not match package.json version ($expected_tag)" >&2
+            exit 1
+          fi
       - run: npm ci
       - run: npm run lint
       - run: npm run typecheck
@@ -108,24 +129,21 @@ jobs:
             done
           '
 
-  container-main:
+  container-publish:
     name: Publish immutable ghcr.io/chrisromp/subcarrier:sha-${{ github.sha }}
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    concurrency:
+      group: subcarrier-sha-publish-${{ github.sha }}
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
+    outputs:
+      digest: ${{ steps.image-digest.outputs.digest }}
     steps:
-      - name: Check out the source commit
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-        with:
-          platforms: arm64
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Log in to GitHub Container Registry
@@ -134,23 +152,74 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check whether immutable commit image already exists
+        id: existing-image
+        shell: bash
+        run: |
+          set -euo pipefail
+          inspect_err="$(mktemp)"
+          trap 'rm -f "$inspect_err"' EXIT
+          if raw="$(docker buildx imagetools inspect --raw "${IMAGE_NAME}:sha-${GITHUB_SHA}" 2>"$inspect_err")"; then
+            if printf '%s' "$raw" | jq -e '
+              ([.manifests[]? | select(.platform.os == "linux" and .platform.architecture == "amd64")] | length > 0) and
+              ([.manifests[]? | select(.platform.os == "linux" and .platform.architecture == "arm64")] | length > 0) and
+              ([.manifests[]? | select(.annotations["vnd.docker.reference.type"] == "attestation-manifest")] | length >= 2)
+            ' >/dev/null; then
+              echo "Reusing existing immutable multi-platform image ${IMAGE_NAME}:sha-${GITHUB_SHA}"
+              echo 'existing=true' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Existing ${IMAGE_NAME}:sha-${GITHUB_SHA} is missing required platforms or attestations; rebuilding"
+          else
+            err_text="$(cat "$inspect_err")"
+            if printf '%s' "$err_text" | grep -qiE 'not found|manifest unknown'; then
+              echo "No existing image found at ${IMAGE_NAME}:sha-${GITHUB_SHA}; building"
+            else
+              echo "Failed to inspect ${IMAGE_NAME}:sha-${GITHUB_SHA}: $err_text" >&2
+              exit 1
+            fi
+          fi
+          echo 'existing=false' >> "$GITHUB_OUTPUT"
+      - name: Check out the exact source commit
+        if: steps.existing-image.outputs.existing != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up QEMU
+        if: steps.existing-image.outputs.existing != 'true'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
       - name: Build and publish immutable multi-platform image
+        if: steps.existing-image.outputs.existing != 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: ghcr.io/chrisromp/subcarrier:sha-${{ github.sha }}
+          tags: ${{ env.IMAGE_NAME }}:sha-${{ github.sha }}
           build-args: APP_VERSION=${{ needs.verify.outputs.app-version }}
           provenance: mode=max
           sbom: true
           cache-from: type=gha,scope=subcarrier-container-main
           cache-to: type=gha,mode=max,scope=subcarrier-container-main
+      - name: Resolve immutable image digest
+        id: image-digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          digest="$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "${IMAGE_NAME}:sha-${GITHUB_SHA}" | jq -r .)"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Unexpected image digest for ${IMAGE_NAME}:sha-${GITHUB_SHA}: $digest" >&2
+            exit 1
+          fi
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
 
   promote-main:
     name: Promote current main image
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: container-main
+    needs: container-publish
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
@@ -162,9 +231,11 @@ jobs:
     steps:
       - name: Check whether this commit is still main
         id: freshness
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           current_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha)"
           if [[ "$current_sha" != "$GITHUB_SHA" ]]; then
             echo "::warning::Skipping :main promotion: main advanced from $GITHUB_SHA to $current_sha"
@@ -184,14 +255,356 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Promote immutable image to main
         if: steps.freshness.outputs.fresh == 'true'
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          IMAGE_DIGEST: ${{ needs.container-publish.outputs.digest }}
         run: |
+          set -euo pipefail
           current_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha)"
           if [[ "$current_sha" != "$GITHUB_SHA" ]]; then
             echo "::warning::Skipping :main promotion after main advanced to $current_sha"
             exit 0
           fi
           docker buildx imagetools create \
-            --tag ghcr.io/chrisromp/subcarrier:main \
-            "ghcr.io/chrisromp/subcarrier:sha-${GITHUB_SHA}"
+            --tag "${IMAGE_NAME}:main" \
+            "${IMAGE_NAME}@${IMAGE_DIGEST}"
+
+  publish-release-tag:
+    name: Publish exact release tag ${{ github.ref_name }}
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: container-publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: subcarrier-release-tag-${{ github.ref_name }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
+      is-stable: ${{ steps.publish.outputs.is-stable }}
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish exact release image tag
+        id: publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_DIGEST: ${{ needs.container-publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          ref_name="$GITHUB_REF_NAME"
+          if [[ ! "$ref_name" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$ ]] || [[ "${#ref_name}" -gt 128 ]]; then
+            echo "Invalid release tag: $ref_name" >&2
+            exit 1
+          fi
+
+          api_err="$(mktemp)"
+          trap 'rm -f "$api_err"' EXIT
+          if ! ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${ref_name}" 2>"$api_err")"; then
+            err_text="$(cat "$api_err")"
+            if printf '%s' "$err_text" | grep -q 'HTTP 404'; then
+              echo "::warning::Skipping release tag publication: tag ${ref_name} no longer exists on remote"
+              echo 'published=false' >> "$GITHUB_OUTPUT"
+              echo 'is-stable=false' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Failed to look up tag ${ref_name}: $err_text" >&2
+            exit 1
+          fi
+
+          if [[ "$(printf '%s' "$ref_json" | jq -r 'type')" != "object" ]] || [[ "$(printf '%s' "$ref_json" | jq -r '.ref // empty')" != "refs/tags/${ref_name}" ]]; then
+            echo "::warning::Skipping release tag publication: tag ${ref_name} no longer exists on remote"
+            echo 'published=false' >> "$GITHUB_OUTPUT"
+            echo 'is-stable=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          obj_type="$(printf '%s' "$ref_json" | jq -r '.object.type')"
+          obj_sha="$(printf '%s' "$ref_json" | jq -r '.object.sha')"
+          hops=0
+          while [[ "$obj_type" == "tag" ]]; do
+            hops=$((hops + 1))
+            if [[ "$hops" -gt 10 ]]; then
+              echo "Tag ${ref_name} exceeded maximum annotated-tag dereference depth" >&2
+              exit 1
+            fi
+            tag_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${obj_sha}")"
+            obj_type="$(printf '%s' "$tag_json" | jq -r '.object.type')"
+            obj_sha="$(printf '%s' "$tag_json" | jq -r '.object.sha')"
+          done
+
+          if [[ "$obj_type" != "commit" ]]; then
+            echo "Tag ${ref_name} resolves to unsupported object type: ${obj_type}" >&2
+            exit 1
+          fi
+          if [[ "$obj_sha" != "$GITHUB_SHA" ]]; then
+            echo "::warning::Skipping release tag publication: tag ${ref_name} now points to ${obj_sha} instead of ${GITHUB_SHA}"
+            echo 'published=false' >> "$GITHUB_OUTPUT"
+            echo 'is-stable=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Publishing ${IMAGE_NAME}@${IMAGE_DIGEST} as ${IMAGE_NAME}:${ref_name}"
+          docker buildx imagetools create \
+            --tag "${IMAGE_NAME}:${ref_name}" \
+            "${IMAGE_NAME}@${IMAGE_DIGEST}"
+
+          echo 'published=true' >> "$GITHUB_OUTPUT"
+          if [[ "$ref_name" == *-* ]]; then
+            echo 'is-stable=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'is-stable=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  reconcile-release-aliases:
+    name: Reconcile release aliases (vX, vX.Y, latest)
+    if: github.event_name == 'push' && github.ref_type == 'tag' && needs.publish-release-tag.outputs.published == 'true' && needs.publish-release-tag.outputs.is-stable == 'true'
+    needs: [container-publish, publish-release-tag]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: subcarrier-release-aliases
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Reconcile stable release aliases from published GHCR tags
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_TAG: ${{ github.ref_name }}
+          CURRENT_DIGEST: ${{ needs.container-publish.outputs.digest }}
+        run: |
+          set -euo pipefail
+          node <<'EOF'
+          const { execFileSync } = require("node:child_process");
+
+          const imageName = process.env.IMAGE_NAME || "";
+          const actor = process.env.GITHUB_ACTOR || "";
+          const ghToken = process.env.GH_TOKEN || "";
+          const currentTag = process.env.CURRENT_TAG || "";
+          const currentDigest = process.env.CURRENT_DIGEST || "";
+
+          if (!imageName.startsWith("ghcr.io/")) {
+            throw new Error(`Unsupported IMAGE_NAME: ${imageName}`);
+          }
+          const imageRepo = imageName.slice("ghcr.io/".length);
+          const STABLE_RE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+          const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+          const ACCEPT_MANIFEST = [
+            "application/vnd.oci.image.index.v1+json",
+            "application/vnd.docker.distribution.manifest.list.v2+json",
+            "application/vnd.oci.image.manifest.v1+json",
+            "application/vnd.docker.distribution.manifest.v2+json",
+          ].join(", ");
+
+          const parseStable = (tag) => {
+            const match = STABLE_RE.exec(tag);
+            if (!match) return null;
+            return {
+              tag,
+              major: BigInt(match[1]),
+              minor: BigInt(match[2]),
+              patch: BigInt(match[3]),
+            };
+          };
+
+          const compareSemver = (a, b) =>
+            a.major !== b.major ? (a.major > b.major ? 1 : -1)
+            : a.minor !== b.minor ? (a.minor > b.minor ? 1 : -1)
+            : a.patch !== b.patch ? (a.patch > b.patch ? 1 : -1)
+            : 0;
+
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+          async function getRegistryToken() {
+            const url = `https://ghcr.io/token?service=ghcr.io&scope=${encodeURIComponent(`repository:${imageRepo}:pull`)}`;
+            const headers = {};
+            if (actor && ghToken) {
+              headers.Authorization = `Basic ${Buffer.from(`${actor}:${ghToken}`).toString("base64")}`;
+            }
+            const res = await fetch(url, { headers });
+            if (!res.ok) {
+              throw new Error(`Failed to obtain GHCR pull token (HTTP ${res.status})`);
+            }
+            const data = await res.json();
+            if (!data || typeof data.token !== "string" || !data.token) {
+              throw new Error("GHCR token endpoint returned an empty token");
+            }
+            return data.token;
+          }
+
+          async function listPublishedTags(bearerToken) {
+            const tags = new Set();
+            let nextUrl = `https://ghcr.io/v2/${imageRepo}/tags/list?n=1000`;
+            for (let page = 0; page < 100 && nextUrl; page += 1) {
+              const res = await fetch(nextUrl, {
+                headers: { Authorization: `Bearer ${bearerToken}` },
+              });
+              if (!res.ok) {
+                throw new Error(`Failed to list GHCR tags from ${nextUrl} (HTTP ${res.status})`);
+              }
+              const data = await res.json();
+              if (Array.isArray(data.tags)) {
+                for (const tag of data.tags) {
+                  if (typeof tag === "string") tags.add(tag);
+                }
+              }
+              const link = res.headers.get("link") || "";
+              const nextMatch = /<([^>]+)>;\s*rel="next"/i.exec(link);
+              if (nextMatch) {
+                const resolved = new URL(nextMatch[1], "https://ghcr.io");
+                if (resolved.origin !== "https://ghcr.io" || !resolved.pathname.startsWith("/v2/")) {
+                  throw new Error(`Refusing unexpected GHCR pagination URL: ${resolved.href}`);
+                }
+                nextUrl = resolved.href;
+              } else {
+                nextUrl = null;
+              }
+            }
+            if (nextUrl) {
+              throw new Error("Exceeded maximum GHCR tag pagination limit");
+            }
+            return tags;
+          }
+
+          async function headManifestDigest(bearerToken, tag, { allowMissing = false, retries = 0 } = {}) {
+            const url = `https://ghcr.io/v2/${imageRepo}/manifests/${encodeURIComponent(tag)}`;
+            for (let attempt = 0; attempt <= retries; attempt += 1) {
+              const res = await fetch(url, {
+                method: "HEAD",
+                headers: {
+                  Authorization: `Bearer ${bearerToken}`,
+                  Accept: ACCEPT_MANIFEST,
+                },
+              });
+              if (res.status === 200) {
+                const digest = res.headers.get("docker-content-digest") || "";
+                if (!DIGEST_RE.test(digest)) {
+                  throw new Error(`Unexpected docker-content-digest for ${tag}: ${digest}`);
+                }
+                return digest;
+              }
+              if (res.status === 404) {
+                if (attempt < retries) {
+                  await sleep(2000);
+                  continue;
+                }
+                if (allowMissing) return null;
+                throw new Error(`Published release tag ${tag} not found in GHCR`);
+              }
+              throw new Error(`Failed to inspect GHCR manifest for ${tag} (HTTP ${res.status})`);
+            }
+            return null;
+          }
+
+          async function main() {
+            const bearerToken = await getRegistryToken();
+            const publishedTags = await listPublishedTags(bearerToken);
+            if (parseStable(currentTag)) {
+              publishedTags.add(currentTag);
+            }
+
+            const stableReleases = [...publishedTags].map(parseStable).filter(Boolean);
+            if (stableReleases.length === 0) {
+              console.log("No published stable releases found; nothing to reconcile.");
+              return;
+            }
+
+            const byMinor = new Map();
+            const byMajor = new Map();
+            let highestOverall = null;
+
+            for (const rel of stableReleases) {
+              const minorKey = `v${rel.major}.${rel.minor}`;
+              const majorKey = `v${rel.major}`;
+              const prevMinor = byMinor.get(minorKey);
+              if (!prevMinor || compareSemver(rel, prevMinor) > 0) {
+                byMinor.set(minorKey, rel);
+              }
+              const prevMajor = byMajor.get(majorKey);
+              if (!prevMajor || compareSemver(rel, prevMajor) > 0) {
+                byMajor.set(majorKey, rel);
+              }
+              if (!highestOverall || compareSemver(rel, highestOverall) > 0) {
+                highestOverall = rel;
+              }
+            }
+
+            const desiredAliases = new Map();
+            for (const [alias, rel] of byMinor.entries()) desiredAliases.set(alias, rel.tag);
+            for (const [alias, rel] of byMajor.entries()) desiredAliases.set(alias, rel.tag);
+            desiredAliases.set("latest", highestOverall.tag);
+
+            const winnerDigests = new Map();
+            for (const winnerTag of new Set(desiredAliases.values())) {
+              const digest = await headManifestDigest(bearerToken, winnerTag, {
+                allowMissing: false,
+                retries: winnerTag === currentTag ? 3 : 0,
+              });
+              if (winnerTag === currentTag && DIGEST_RE.test(currentDigest) && digest !== currentDigest) {
+                throw new Error(
+                  `Digest mismatch for ${currentTag}: GHCR has ${digest}, expected ${currentDigest}`
+                );
+              }
+              winnerDigests.set(winnerTag, digest);
+            }
+
+            const updatesByDigest = new Map();
+            for (const [alias, winnerTag] of desiredAliases.entries()) {
+              const targetDigest = winnerDigests.get(winnerTag);
+              const existingDigest = await headManifestDigest(bearerToken, alias, { allowMissing: true });
+              if (existingDigest === targetDigest) {
+                continue;
+              }
+              let entry = updatesByDigest.get(targetDigest);
+              if (!entry) {
+                entry = { digest: targetDigest, sourceTag: winnerTag, aliases: [] };
+                updatesByDigest.set(targetDigest, entry);
+              }
+              entry.aliases.push(alias);
+            }
+
+            if (updatesByDigest.size === 0) {
+              console.log("All release aliases are already up to date.");
+              return;
+            }
+
+            for (const group of updatesByDigest.values()) {
+              group.aliases.sort();
+              console.log(
+                `Updating aliases [${group.aliases.join(", ")}] -> ${group.sourceTag} (${group.digest})`
+              );
+              const args = ["buildx", "imagetools", "create"];
+              for (const alias of group.aliases) {
+                args.push("--tag", `${imageName}:${alias}`);
+              }
+              args.push(`${imageName}@${group.digest}`);
+              execFileSync("docker", args, { stdio: "inherit" });
+            }
+          }
+
+          main().catch((err) => {
+            console.error(err instanceof Error ? err.message : String(err));
+            process.exit(1);
+          });
+          EOF
