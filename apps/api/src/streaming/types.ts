@@ -63,6 +63,7 @@ export interface VaapiResolvedOptions {
 
 export interface QsvResolvedOptions {
   readonly lowPower: boolean;
+  readonly hwDecode?: boolean;
 }
 
 export interface ResolvedTranscodeProfile {

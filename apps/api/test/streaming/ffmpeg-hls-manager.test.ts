@@ -3245,6 +3245,162 @@ describe("FfmpegHlsManager", () => {
     await manager.shutdown();
   });
 
+  it("retries QSV with software decode while preserving h264_qsv encoding even when fallbackPolicy is fail", async () => {
+    const strictQsvProfile: ResolvedTranscodeProfile = {
+      requested: "qsv",
+      active: "qsv",
+      fallbackPolicy: "fail",
+      fallbackActive: false,
+      ready: true,
+      devicePath: "/dev/dri/renderD128",
+      qsv: { lowPower: true },
+    };
+    const { clock, fs, spawnCalls, logs, manager } = createHarness({
+      transcodeProfile: strictQsvProfile,
+    });
+
+    const startPromise = manager.start({
+      leaseId: "lease-qsv-sw-retry",
+      tunerId: "tuner0",
+      channel: "5.1",
+      variants: ["720p"],
+    });
+    await flushMicrotasks();
+
+    // First attempt uses VA-API hardware decode + QSV encode and fails before readiness.
+    expect(spawnCalls).toHaveLength(1);
+    const firstCall = spawnCalls[0]!;
+    expect(firstCall.args).toContain("-hwaccel");
+    expect(firstCall.args).toContain("h264_qsv");
+    firstCall.child.stderr.write(
+      "VA-API decode failed on http://192.168.77.42:5004/tuner0/v5.1\n",
+    );
+    firstCall.child.emitExit(1, null);
+    await flushMicrotasks();
+
+    // Retries once with software decode while keeping QSV encoding and low_power setting.
+    expect(fs.removed).toContain(firstCall.generationDir);
+    expect(spawnCalls).toHaveLength(2);
+    const retryCall = spawnCalls[1]!;
+    expect(retryCall.args).not.toContain("-hwaccel");
+    expect(retryCall.args).not.toContain("-extra_hw_frames");
+    expect(retryCall.args).toContain("h264_qsv");
+    expect(retryCall.args).toContain("-low_power");
+
+    const warnLog = logs.find(
+      (entry) =>
+        entry.level === "warn" &&
+        entry.message.includes("retrying with software decode and qsv encoding"),
+    );
+    expect(warnLog).toBeDefined();
+    expect(warnLog?.meta?.stderrTail).toContain("VA-API decode failed");
+    expect(JSON.stringify(warnLog)).not.toContain("192.168.77.42");
+
+    fs.writeFixtureFiles(retryCall.generationDir);
+    await clock.advanceBy(100);
+    const status = await startPromise;
+    expect(status.state).toBe("running");
+    expect(status.generationDir).toBe(retryCall.generationDir);
+    expect(manager.getTranscodeProfile()).toEqual(strictQsvProfile);
+
+    await manager.shutdown();
+  });
+
+  it("rejects without CPU fallback when both QSV hw-decode and sw-decode attempts fail and fallbackPolicy is fail", async () => {
+    const strictQsvProfile: ResolvedTranscodeProfile = {
+      requested: "qsv",
+      active: "qsv",
+      fallbackPolicy: "fail",
+      fallbackActive: false,
+      ready: true,
+      devicePath: "/dev/dri/renderD128",
+      qsv: { lowPower: false },
+    };
+    const { fs, spawnCalls, manager } = createHarness({
+      transcodeProfile: strictQsvProfile,
+    });
+
+    const startPromise = manager.start({
+      leaseId: "lease-qsv-strict-fail",
+      tunerId: "tuner0",
+      channel: "5.1",
+      variants: ["720p"],
+    });
+    const rejection = expect(startPromise).rejects.toThrow(StreamReadinessError);
+    await flushMicrotasks();
+
+    expect(spawnCalls).toHaveLength(1);
+    spawnCalls[0]!.child.emitExit(1, null);
+    await flushMicrotasks();
+
+    expect(spawnCalls).toHaveLength(2);
+    expect(spawnCalls[1]!.args).not.toContain("-hwaccel");
+    expect(spawnCalls[1]!.args).toContain("h264_qsv");
+    spawnCalls[1]!.child.emitExit(1, null);
+    await rejection;
+
+    // Did not fall back to CPU libx264 because fallbackPolicy is fail.
+    expect(spawnCalls).toHaveLength(2);
+    expect(fs.removed).toContain(spawnCalls[0]!.generationDir);
+    expect(fs.removed).toContain(spawnCalls[1]!.generationDir);
+
+    await manager.shutdown();
+  });
+
+  it("falls back to CPU after QSV hw-decode and sw-decode attempts both fail when fallbackPolicy is cpu", async () => {
+    const autoQsvProfile: ResolvedTranscodeProfile = {
+      requested: "auto",
+      active: "qsv",
+      fallbackPolicy: "cpu",
+      fallbackActive: false,
+      ready: true,
+      devicePath: "/dev/dri/renderD128",
+      qsv: { lowPower: false },
+    };
+    const { clock, fs, spawnCalls, manager } = createHarness({
+      transcodeProfile: autoQsvProfile,
+    });
+
+    const startPromise = manager.start({
+      leaseId: "lease-qsv-cpu-fallback",
+      tunerId: "tuner0",
+      channel: "5.1",
+      variants: ["720p"],
+    });
+    await flushMicrotasks();
+
+    // Attempt 1: QSV + VA-API hw decode fails.
+    expect(spawnCalls).toHaveLength(1);
+    expect(spawnCalls[0]!.args).toContain("-hwaccel");
+    expect(spawnCalls[0]!.args).toContain("h264_qsv");
+    spawnCalls[0]!.child.emitExit(1, null);
+    await flushMicrotasks();
+
+    // Attempt 2: QSV + software decode fails.
+    expect(spawnCalls).toHaveLength(2);
+    expect(spawnCalls[1]!.args).not.toContain("-hwaccel");
+    expect(spawnCalls[1]!.args).toContain("h264_qsv");
+    spawnCalls[1]!.child.emitExit(1, null);
+    await flushMicrotasks();
+
+    // Attempt 3: CPU fallback succeeds.
+    expect(spawnCalls).toHaveLength(3);
+    expect(spawnCalls[2]!.args).toContain("libx264");
+    expect(spawnCalls[2]!.args).not.toContain("h264_qsv");
+    fs.writeFixtureFiles(spawnCalls[2]!.generationDir);
+    await clock.advanceBy(100);
+    const status = await startPromise;
+    expect(status.state).toBe("running");
+    expect(manager.getTranscodeProfile()).toMatchObject({
+      requested: "auto",
+      active: "cpu",
+      fallbackActive: true,
+      ready: true,
+    });
+
+    await manager.shutdown();
+  });
+
   it("caches a single-flight resolveTranscodeProfile() probe across concurrent start() calls", async () => {
     let probeCalls = 0;
     let resolveProbe!: (profile: ResolvedTranscodeProfile) => void;
@@ -3398,6 +3554,101 @@ describe("FfmpegHlsManager", () => {
     await shutdownPromise;
 
     // Shutdown guard must prevent spawning a CPU replacement.
+    expect(spawnCalls).toHaveLength(1);
+    expect(manager.getOccupiedTuners()).toEqual([]);
+  });
+
+  it("does NOT spawn QSV software-decode retry when QSV readiness times out and the child ignores termination (keeps tuner reserved until exit)", async () => {
+    const qsvProfile: ResolvedTranscodeProfile = {
+      requested: "qsv",
+      active: "qsv",
+      fallbackPolicy: "fail",
+      fallbackActive: false,
+      ready: true,
+      devicePath: "/dev/dri/renderD128",
+      qsv: { lowPower: false },
+    };
+    const { clock, spawnCalls, manager } = createHarness({
+      transcodeProfile: qsvProfile,
+    });
+
+    const startPromise = manager.start({
+      leaseId: "lease-qsv-lingering",
+      tunerId: "tuner0",
+      channel: "5.1",
+      variants: ["720p"],
+    });
+    const rejection = expect(startPromise).rejects.toThrow(StreamReadinessError);
+    await flushMicrotasks();
+
+    expect(spawnCalls).toHaveLength(1);
+    const firstCall = spawnCalls[0]!;
+    expect(firstCall.args).toContain("-hwaccel");
+    expect(firstCall.args).toContain("h264_qsv");
+    firstCall.child.ignoreSigterm = true;
+    firstCall.child.ignoreSigkill = true;
+
+    // Trigger readiness timeout (5_000ms), then grace (2_000ms) + hard SIGKILL timeout (5_000ms) so the stop lingers.
+    await clock.advanceBy(5_000);
+    await clock.advanceBy(2_000);
+    await clock.advanceBy(5_000);
+    await rejection;
+
+    // No QSV software-decode retry should spawn while the lingering child still holds tuner0.
+    expect(spawnCalls).toHaveLength(1);
+    expect(manager.getOccupiedTuners()).toContain("tuner0");
+
+    // Once the lingering hardware process finally exits, the tuner reservation is released.
+    firstCall.child.emitExit(null, "SIGKILL");
+    await flushMicrotasks();
+    expect(manager.getOccupiedTuners()).not.toContain("tuner0");
+
+    await manager.shutdown();
+  });
+
+  it("does NOT spawn QSV software-decode retry when shutdown starts while rolling back a failed QSV launch", async () => {
+    const qsvProfile: ResolvedTranscodeProfile = {
+      requested: "qsv",
+      active: "qsv",
+      fallbackPolicy: "fail",
+      fallbackActive: false,
+      ready: true,
+      devicePath: "/dev/dri/renderD128",
+      qsv: { lowPower: false },
+    };
+    const { clock, spawnCalls, manager } = createHarness({
+      transcodeProfile: qsvProfile,
+    });
+
+    const startPromise = manager.start({
+      leaseId: "lease-qsv-shutdown",
+      tunerId: "tuner0",
+      channel: "5.1",
+      variants: ["720p"],
+    });
+    const rejection = expect(startPromise).rejects.toThrow(StreamReadinessError);
+    await flushMicrotasks();
+
+    expect(spawnCalls).toHaveLength(1);
+    const firstCall = spawnCalls[0]!;
+    expect(firstCall.args).toContain("-hwaccel");
+    expect(firstCall.args).toContain("h264_qsv");
+    firstCall.child.ignoreSigterm = true;
+
+    // Readiness times out (5_000ms); rollback sends SIGTERM and awaits exit before launchGeneration's catch runs.
+    await clock.advanceBy(5_000);
+    expect(firstCall.child.signalsReceived).toContain("SIGTERM");
+
+    // Begin manager shutdown while rollback is still awaiting process exit.
+    const shutdownPromise = manager.shutdown();
+    await flushMicrotasks();
+
+    // Let the hardware child exit so rollback completes under shuttingDown=true.
+    firstCall.child.emitExit(null, "SIGTERM");
+    await rejection;
+    await shutdownPromise;
+
+    // Shutdown guard must prevent spawning a QSV software-decode replacement.
     expect(spawnCalls).toHaveLength(1);
     expect(manager.getOccupiedTuners()).toEqual([]);
   });

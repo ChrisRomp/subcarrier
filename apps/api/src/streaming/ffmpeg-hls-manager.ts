@@ -645,39 +645,72 @@ export class FfmpegHlsManager {
       );
     }
 
+    let lastError: unknown;
     try {
       return await this.launchGenerationAttempt(leaseId, request, resolvedProfile);
     } catch (err) {
-      const canFallbackToCpu =
-        resolvedProfile.active !== "cpu" &&
-        resolvedProfile.fallbackPolicy === "cpu" &&
-        err instanceof StreamReadinessError &&
-        !this.shuttingDown &&
-        !this.hasStoppingGenerationForTuner(request.tunerId);
-
-      if (!canFallbackToCpu) {
-        throw err;
-      }
-
-      const cpuFallbackProfile: ResolvedTranscodeProfile = {
-        requested: resolvedProfile.requested,
-        active: "cpu",
-        fallbackPolicy: resolvedProfile.fallbackPolicy,
-        fallbackActive: true,
-        ready: true,
-        devicePath: resolvedProfile.devicePath,
-        reason: resolvedProfile.reason,
-      };
-      this.logger.warn("hardware transcode failed before readiness; retrying with cpu fallback", {
-        leaseId,
-        tunerId: request.tunerId,
-        channel: request.channel,
-        failedBackend: resolvedProfile.active,
-        error: redactFallbackDiagnostic(err.message, leaseId),
-        stderrTail: redactFallbackDiagnostic(err.stderrTail, leaseId),
-      });
-      return this.launchGenerationAttempt(leaseId, request, cpuFallbackProfile);
+      lastError = err;
     }
+
+    if (
+      resolvedProfile.active === "qsv" &&
+      resolvedProfile.qsv?.hwDecode !== false &&
+      lastError instanceof StreamReadinessError &&
+      !this.shuttingDown &&
+      !this.hasStoppingGenerationForTuner(request.tunerId)
+    ) {
+      const qsvSwDecodeProfile: ResolvedTranscodeProfile = {
+        ...resolvedProfile,
+        qsv: {
+          lowPower: resolvedProfile.qsv?.lowPower ?? false,
+          hwDecode: false,
+        },
+      };
+      this.logger.warn(
+        "qsv hardware decode failed before readiness; retrying with software decode and qsv encoding",
+        {
+          leaseId,
+          tunerId: request.tunerId,
+          channel: request.channel,
+          error: redactFallbackDiagnostic(lastError.message, leaseId),
+          stderrTail: redactFallbackDiagnostic(lastError.stderrTail, leaseId),
+        },
+      );
+      try {
+        return await this.launchGenerationAttempt(leaseId, request, qsvSwDecodeProfile);
+      } catch (retryErr) {
+        lastError = retryErr;
+      }
+    }
+
+    if (
+      resolvedProfile.active === "cpu" ||
+      resolvedProfile.fallbackPolicy !== "cpu" ||
+      !(lastError instanceof StreamReadinessError) ||
+      this.shuttingDown ||
+      this.hasStoppingGenerationForTuner(request.tunerId)
+    ) {
+      throw lastError;
+    }
+
+    const cpuFallbackProfile: ResolvedTranscodeProfile = {
+      requested: resolvedProfile.requested,
+      active: "cpu",
+      fallbackPolicy: resolvedProfile.fallbackPolicy,
+      fallbackActive: true,
+      ready: true,
+      devicePath: resolvedProfile.devicePath,
+      reason: resolvedProfile.reason,
+    };
+    this.logger.warn("hardware transcode failed before readiness; retrying with cpu fallback", {
+      leaseId,
+      tunerId: request.tunerId,
+      channel: request.channel,
+      failedBackend: resolvedProfile.active,
+      error: redactFallbackDiagnostic(lastError.message, leaseId),
+      stderrTail: redactFallbackDiagnostic(lastError.stderrTail, leaseId),
+    });
+    return this.launchGenerationAttempt(leaseId, request, cpuFallbackProfile);
   }
 
   private async launchGenerationAttempt(

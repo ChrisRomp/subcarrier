@@ -91,7 +91,7 @@ export function buildHardwareProbeArgs(candidate: HardwareProbeCandidate): strin
         "va",
         ...syntheticInput,
         "-vf",
-        "setfield=tff,format=nv12,hwupload,deinterlace_vaapi=mode=default:rate=frame:auto=1,scale_vaapi=w=640:h=360:format=nv12",
+        "setfield=tff,format=nv12,hwupload,deinterlace_vaapi=mode=bob:rate=frame:auto=1,scale_vaapi=w=640:h=360:format=nv12",
         "-c:v",
         "h264_vaapi",
         "-profile:v",
@@ -115,13 +115,11 @@ export function buildHardwareProbeArgs(candidate: HardwareProbeCandidate): strin
         ...baseArgs,
         "-init_hw_device",
         `vaapi=va:${candidate.devicePath}`,
-        "-init_hw_device",
-        "qsv=qsv@va",
         "-filter_hw_device",
-        "qsv",
+        "va",
         ...syntheticInput,
         "-vf",
-        "setfield=tff,format=nv12,hwupload=extra_hw_frames=64,vpp_qsv=deinterlace=2,scale_qsv=w=640:h=360:format=nv12",
+        "setfield=tff,format=nv12,hwupload=extra_hw_frames=64,deinterlace_vaapi=mode=bob:rate=frame:auto=1,hwmap=derive_device=qsv,format=qsv,scale_qsv=w=640:h=360:format=nv12",
         "-c:v",
         "h264_qsv",
         "-profile:v",
@@ -333,7 +331,12 @@ function classifyProbeFailure(stderr: string): {
     return { reason: "encoder_unavailable", drmDeviceBroken: false };
   }
 
-  if (lower.includes("device creation failed") || lower.includes("no va display")) {
+  if (
+    lower.includes("device creation failed") ||
+    lower.includes("no va display") ||
+    lower.includes("derived device context") ||
+    lower.includes("derived frames context")
+  ) {
     return { reason: "device_unavailable", drmDeviceBroken: false };
   }
 

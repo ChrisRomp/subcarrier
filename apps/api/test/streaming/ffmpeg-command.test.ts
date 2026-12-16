@@ -396,11 +396,12 @@ describe("ffmpeg-command", () => {
       expect(args.indexOf("-init_hw_device")).toBeGreaterThan(-1);
       expect(args.indexOf("-init_hw_device")).toBeLessThan(inputIdx);
       expect(args[args.indexOf("-init_hw_device") + 1]).toBe("vaapi=va:/dev/dri/renderD128");
+      expect(args[args.indexOf("-filter_hw_device") + 1]).toBe("va");
       expect(args[args.indexOf("-hwaccel") + 1]).toBe("vaapi");
-      expect(args[args.indexOf("-hwaccel_device") + 1]).toBe("/dev/dri/renderD128");
+      expect(args[args.indexOf("-hwaccel_device") + 1]).toBe("va");
       expect(args[args.indexOf("-hwaccel_output_format") + 1]).toBe("vaapi");
       expect(args[args.indexOf("-filter_complex") + 1]).toBe(
-        "[0:v]format=nv12|vaapi,hwupload,deinterlace_vaapi=mode=default:rate=frame:auto=1,fps=30000/1001,scale_vaapi=w=1280:h=720:format=nv12[v720]",
+        "[0:v]format=nv12|vaapi,hwupload,deinterlace_vaapi=mode=bob:rate=frame:auto=1,fps=30000/1001,scale_vaapi=w=1280:h=720:format=nv12[v720]",
       );
       expect(args[args.indexOf("-c:v") + 1]).toBe("h264_vaapi");
       expect(args[args.indexOf("-rc_mode") + 1]).toBe("VBR");
@@ -430,7 +431,7 @@ describe("ffmpeg-command", () => {
       });
 
       expect(args[args.indexOf("-filter_complex") + 1]).toBe(
-        "[0:v]format=nv12|vaapi,hwupload,deinterlace_vaapi=mode=default:rate=frame:auto=1,fps=30000/1001,split=3[v720in][v540in][v360in];[v720in]scale_vaapi=w=1280:h=720:format=nv12[v720];[v540in]scale_vaapi=w=960:h=540:format=nv12[v540];[v360in]scale_vaapi=w=640:h=360:format=nv12[v360]",
+        "[0:v]format=nv12|vaapi,hwupload,deinterlace_vaapi=mode=bob:rate=frame:auto=1,fps=30000/1001,split=3[v720in][v540in][v360in];[v720in]scale_vaapi=w=1280:h=720:format=nv12[v720];[v540in]scale_vaapi=w=960:h=540:format=nv12[v540];[v360in]scale_vaapi=w=640:h=360:format=nv12[v360]",
       );
       expect(args[args.indexOf("-low_power") + 1]).toBe("1");
       expect(args[args.indexOf("-rc_mode") + 1]).toBe("CQP");
@@ -444,7 +445,7 @@ describe("ffmpeg-command", () => {
       expect(args).not.toContain("-bufsize:v:0");
     });
 
-    it("builds QSV arguments using VA-API device derivation, vpp_qsv deinterlace, scale_qsv, and h264_qsv", () => {
+    it("builds QSV arguments using VA-API hardware decode, deinterlace_vaapi, zero-copy hwmap to QSV, scale_qsv, and h264_qsv", () => {
       const args = buildFfmpegHlsArgs({
         streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
         generationDir: "/tmp/subcarrier/hls/gen-qsv",
@@ -461,22 +462,60 @@ describe("ffmpeg-command", () => {
       });
 
       const inputIdx = args.indexOf("-i");
-      expect(args.slice(0, inputIdx)).toEqual(
-        expect.arrayContaining([
-          "-init_hw_device",
-          "vaapi=va:/dev/dri/renderD128",
-          "qsv=qsv@va",
-          "-filter_hw_device",
-          "qsv",
-        ]),
-      );
+      for (const [option, value] of [
+        ["-init_hw_device", "vaapi=va:/dev/dri/renderD128"],
+        ["-filter_hw_device", "va"],
+        ["-hwaccel", "vaapi"],
+        ["-hwaccel_device", "va"],
+        ["-hwaccel_output_format", "vaapi"],
+        ["-extra_hw_frames", "64"],
+      ] as const) {
+        const optionIdx = args.indexOf(option);
+        expect(optionIdx).toBeGreaterThanOrEqual(0);
+        expect(optionIdx + 1).toBeLessThan(inputIdx);
+        expect(args[optionIdx + 1]).toBe(value);
+      }
+      expect(args).not.toContain("qsv=qsv@va");
       expect(args[args.indexOf("-filter_complex") + 1]).toBe(
-        "[0:v]format=nv12|qsv,hwupload=extra_hw_frames=64,vpp_qsv=deinterlace=2,fps=30000/1001,scale_qsv=w=960:h=540:format=nv12[v540]",
+        "[0:v]format=nv12|vaapi,hwupload=extra_hw_frames=64,deinterlace_vaapi=mode=bob:rate=frame:auto=1,hwmap=derive_device=qsv,format=qsv,fps=30000/1001,scale_qsv=w=960:h=540:format=nv12[v540]",
       );
       expect(args[args.indexOf("-c:v") + 1]).toBe("h264_qsv");
       expect(args[args.indexOf("-forced_idr") + 1]).toBe("1");
       expect(args[args.indexOf("-low_power") + 1]).toBe("1");
       expect(args[args.indexOf("-b:v:0") + 1]).toBe("1500k");
+
+      const swDecodeArgs = buildFfmpegHlsArgs({
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        generationDir: "/tmp/subcarrier/hls/gen-qsv-swdecode",
+        variants: ["720p"],
+        transcodeProfile: {
+          requested: "qsv",
+          active: "qsv",
+          fallbackPolicy: "fail",
+          fallbackActive: false,
+          ready: true,
+          devicePath: "/dev/dri/renderD128",
+          qsv: { lowPower: false, hwDecode: false },
+        },
+      });
+      const swInputIdx = swDecodeArgs.indexOf("-i");
+      for (const [option, value] of [
+        ["-init_hw_device", "vaapi=va:/dev/dri/renderD128"],
+        ["-filter_hw_device", "va"],
+      ] as const) {
+        const optionIdx = swDecodeArgs.indexOf(option);
+        expect(optionIdx).toBeGreaterThanOrEqual(0);
+        expect(optionIdx + 1).toBeLessThan(swInputIdx);
+        expect(swDecodeArgs[optionIdx + 1]).toBe(value);
+      }
+      expect(swDecodeArgs).not.toContain("-hwaccel");
+      expect(swDecodeArgs).not.toContain("-hwaccel_device");
+      expect(swDecodeArgs).not.toContain("-hwaccel_output_format");
+      expect(swDecodeArgs).not.toContain("-extra_hw_frames");
+      expect(swDecodeArgs[swDecodeArgs.indexOf("-filter_complex") + 1]).toBe(
+        "[0:v]format=nv12|vaapi,hwupload=extra_hw_frames=64,deinterlace_vaapi=mode=bob:rate=frame:auto=1,hwmap=derive_device=qsv,format=qsv,fps=30000/1001,scale_qsv=w=1280:h=720:format=nv12[v720]",
+      );
+      expect(swDecodeArgs[swDecodeArgs.indexOf("-c:v") + 1]).toBe("h264_qsv");
 
       const multiArgs = buildFfmpegHlsArgs({
         streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
@@ -493,7 +532,7 @@ describe("ffmpeg-command", () => {
         },
       });
       expect(multiArgs[multiArgs.indexOf("-filter_complex") + 1]).toBe(
-        "[0:v]format=nv12|qsv,hwupload=extra_hw_frames=64,vpp_qsv=deinterlace=2,fps=30000/1001,split=2[v720in][v360in];[v720in]scale_qsv=w=1280:h=720:format=nv12[v720];[v360in]scale_qsv=w=640:h=360:format=nv12[v360]",
+        "[0:v]format=nv12|vaapi,hwupload=extra_hw_frames=64,deinterlace_vaapi=mode=bob:rate=frame:auto=1,hwmap=derive_device=qsv,format=qsv,fps=30000/1001,split=2[v720in][v360in];[v720in]scale_qsv=w=1280:h=720:format=nv12[v720];[v360in]scale_qsv=w=640:h=360:format=nv12[v360]",
       );
     });
 
