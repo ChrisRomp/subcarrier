@@ -415,6 +415,38 @@ describe("probeTranscodeCapabilities", () => {
       ready: true,
       reason: "encoder_unavailable",
     });
+
+    const noQsvVppRunner = vi.fn<FfmpegProbeRunner>().mockResolvedValue({
+      ok: false,
+      stderr: "[Parsed_vpp_qsv_3 @ 0x55] Failed to create a qsvvpp: unsupported (-3)",
+    });
+    const qsvStrictFail = await probeTranscodeCapabilities({
+      mode: "qsv",
+      fallbackPolicy: "fail",
+      runProbe: noQsvVppRunner,
+    });
+    expect(qsvStrictFail).toMatchObject({
+      requested: "qsv",
+      active: "qsv",
+      fallbackPolicy: "fail",
+      fallbackActive: false,
+      ready: false,
+      reason: "encoder_unavailable",
+    });
+
+    const qsvCpuFallback = await probeTranscodeCapabilities({
+      mode: "qsv",
+      fallbackPolicy: "cpu",
+      runProbe: noQsvVppRunner,
+    });
+    expect(qsvCpuFallback).toMatchObject({
+      requested: "qsv",
+      active: "cpu",
+      fallbackPolicy: "cpu",
+      fallbackActive: true,
+      ready: true,
+      reason: "encoder_unavailable",
+    });
   });
 
   it("aborts immediately and stops probing further candidates when AbortSignal fires", async () => {

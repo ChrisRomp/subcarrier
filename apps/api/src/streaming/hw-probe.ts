@@ -325,7 +325,10 @@ function classifyProbeFailure(stderr: string): {
     lower.includes("deinterlacing is not supported") ||
     lower.includes("no usable deinterlacing mode") ||
     lower.includes("vaentrypoint is not supported") ||
-    lower.includes("unsupported entrypoint")
+    lower.includes("unsupported entrypoint") ||
+    (lower.includes("qsvvpp") && lower.includes("unsupported")) ||
+    (lower.includes("vpp_qsv") && lower.includes("unsupported")) ||
+    lower.includes("unsupported (-3)")
   ) {
     return { reason: "encoder_unavailable", drmDeviceBroken: false };
   }
