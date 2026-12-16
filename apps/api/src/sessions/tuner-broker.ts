@@ -238,16 +238,21 @@ export class TunerBroker {
       viewer.lastHeartbeatAt = this.clock.now();
       this.rescheduleHeartbeatSweep();
 
-      if (lease.channelId === channelId) {
+      const sameChannel = lease.channelId === channelId;
+      const requestedQualityChange =
+        isController && options?.quality !== undefined && options.quality !== lease.quality;
+      if (sameChannel && !requestedQualityChange) {
         const role: ViewerRole = isController ? "controller" : "follower";
         return { ok: true, session: this.toViewerSession(lease, viewer, role) };
       }
 
-      const destination = this.findLeaseByChannel(channelId);
-      if (destination) {
-        this.detachViewerFromLease(viewer, lease);
-        const role = this.attachViewerToLease(viewer, destination);
-        return { ok: true, session: this.toViewerSession(destination, viewer, role) };
+      if (!sameChannel) {
+        const destination = this.findLeaseByChannel(channelId);
+        if (destination && destination !== lease) {
+          this.detachViewerFromLease(viewer, lease);
+          const role = this.attachViewerToLease(viewer, destination);
+          return { ok: true, session: this.toViewerSession(destination, viewer, role) };
+        }
       }
 
       if (!isController) {

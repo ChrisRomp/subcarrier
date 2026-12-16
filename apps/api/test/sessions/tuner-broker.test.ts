@@ -1352,6 +1352,64 @@ describe("TunerBroker", () => {
       quality: "360p",
     });
 
+    // Same-channel controller request with a differing quality retunes in place without demoting controller or detaching followers
+    const sameChannelQualityRetune = await broker.changeChannel(
+      controller.session.viewerToken,
+      "7.1",
+      { quality: "540p" },
+    );
+    expect(sameChannelQualityRetune.ok).toBe(true);
+    if (!sameChannelQualityRetune.ok) {
+      throw new Error("expected same-channel controller quality override to retune");
+    }
+    expect(sameChannelQualityRetune.session).toMatchObject({
+      leaseId: controller.session.leaseId,
+      channelId: "7.1",
+      quality: "540p",
+      role: "controller",
+    });
+    expect(sameChannelQualityRetune.session.generation).not.toBe(retuned.session.generation);
+    expect(driver.retuneCalls).toHaveLength(2);
+    expect(driver.retuneCalls[1]).toMatchObject({
+      leaseId: controller.session.leaseId,
+      channelId: "7.1",
+      quality: "540p",
+      previousGeneration: retuned.session.generation,
+    });
+    expect(broker.getSession(follower.session.viewerToken)).toMatchObject({
+      leaseId: controller.session.leaseId,
+      channelId: "7.1",
+      quality: "540p",
+      generation: sameChannelQualityRetune.session.generation,
+      role: "follower",
+    });
+
+    // Same-channel controller request with matching quality is a no-op
+    const sameChannelNoop = await broker.changeChannel(controller.session.viewerToken, "7.1", {
+      quality: "540p",
+    });
+    expect(sameChannelNoop.ok).toBe(true);
+    if (sameChannelNoop.ok) {
+      expect(sameChannelNoop.session.generation).toBe(sameChannelQualityRetune.session.generation);
+    }
+    expect(driver.retuneCalls).toHaveLength(2);
+
+    // Same-channel follower request with differing quality does not retune the shared lease
+    const followerSameChannel = await broker.changeChannel(follower.session.viewerToken, "7.1", {
+      quality: "360p",
+    });
+    expect(followerSameChannel.ok).toBe(true);
+    if (followerSameChannel.ok) {
+      expect(followerSameChannel.session).toMatchObject({
+        leaseId: controller.session.leaseId,
+        channelId: "7.1",
+        quality: "540p",
+        generation: sameChannelQualityRetune.session.generation,
+        role: "follower",
+      });
+    }
+    expect(driver.retuneCalls).toHaveLength(2);
+
     // Follower switching to an inactive channel with valid quality override starts the new stream with that quality
     const followerMoved = await broker.changeChannel(follower.session.viewerToken, "9.1", {
       quality: "540p",

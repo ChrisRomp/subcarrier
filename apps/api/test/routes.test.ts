@@ -989,6 +989,35 @@ describe("Controller-only watch mutations (channel and quality)", () => {
         quality: "360p",
       }),
     );
+
+    // Same-channel controller POST with a different quality retunes to the requested quality
+    const sameChannelOverride = await app.inject({
+      method: "POST",
+      url: `/api/watch/${ctrl.leaseId}/channel`,
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${ctrl.token}`,
+      },
+      payload: { channelId: "4.1", quality: "540p" },
+    });
+    expect(sameChannelOverride.statusCode).toBe(200);
+    const sameChannelBody = sameChannelOverride.json();
+    expect(sameChannelBody).toMatchObject({
+      leaseId: ctrl.leaseId,
+      channelId: "4.1",
+      quality: "540p",
+      role: "controller",
+    });
+    expect(sameChannelBody.generation).not.toBe(updated.generation);
+    expect(retuneSpy).toHaveBeenCalledTimes(2);
+    expect(retuneSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        leaseId: ctrl.leaseId,
+        channelId: "4.1",
+        quality: "540p",
+        previousGeneration: updated.generation,
+      }),
+    );
   });
 
   it("allows controller to change quality via POST /api/watch/:leaseId/quality and rejects follower with 403", async () => {
