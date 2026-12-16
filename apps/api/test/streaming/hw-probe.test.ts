@@ -55,7 +55,9 @@ describe("probeTranscodeCapabilities", () => {
     expect(args).toContain("h264_vaapi");
     expect(args).toContain("-frames:v");
     expect(args).toContain("null");
-    expect(args.join(" ")).toContain("scale_vaapi=w=640:h=360:format=nv12");
+    expect(args[args.indexOf("-vf") + 1]).toBe(
+      "setfield=tff,format=nv12,hwupload,deinterlace_vaapi=mode=default:rate=frame:auto=1,scale_vaapi=w=640:h=360:format=nv12",
+    );
     expect(args).not.toContain("-low_power");
     expect(args).toContain("VBR");
   });
@@ -205,10 +207,12 @@ describe("probeTranscodeCapabilities", () => {
     expect(args).toContain("qsv=qsv@va");
     expect(args).toContain("h264_qsv");
     expect(args).toContain("-low_power");
-    expect(args.join(" ")).toContain("scale_qsv=w=640:h=360:format=nv12");
+    expect(args[args.indexOf("-vf") + 1]).toBe(
+      "setfield=tff,format=nv12,hwupload=extra_hw_frames=64,vpp_qsv=deinterlace=2,scale_qsv=w=640:h=360:format=nv12",
+    );
   });
 
-  it("probes NVENC using CUDA upload and scale_cuda", async () => {
+  it("probes NVENC using CUDA upload, yadif_cuda deinterlace, and scale_cuda", async () => {
     const runProbe = vi.fn<FfmpegProbeRunner>().mockResolvedValueOnce({
       ok: true,
       stderr: "",
@@ -230,7 +234,9 @@ describe("probeTranscodeCapabilities", () => {
     const args = runProbe.mock.calls[0]![1];
     expect(args).toContain("cuda=cu");
     expect(args).toContain("h264_nvenc");
-    expect(args.join(" ")).toContain("hwupload_cuda,scale_cuda=w=640:h=360:format=nv12");
+    expect(args[args.indexOf("-vf") + 1]).toBe(
+      "setfield=tff,format=nv12,hwupload_cuda,yadif_cuda=mode=send_frame:parity=auto:deint=interlaced,scale_cuda=w=640:h=360:format=nv12",
+    );
   });
 
   it("probes auto in vaapi -> qsv -> nvenc order, skipping QSV when DRM device is unavailable", async () => {
@@ -329,16 +335,118 @@ describe("probeTranscodeCapabilities", () => {
     expect(profile.diagnostic).toContain("<REDACTED_URL>");
   });
 
-  it("exports buildHardwareProbeArgs with safe non-interactive flags and 1280x720 -> 640x360 scaling", () => {
-    const args = buildHardwareProbeArgs({
+  it("exports buildHardwareProbeArgs with safe non-interactive flags, interlaced deinterlacing, and 1280x720 -> 640x360 scaling", () => {
+    const vaapiArgs = buildHardwareProbeArgs({
       backend: "vaapi",
       devicePath: "/dev/dri/renderD128",
       lowPower: false,
       rateControl: "vbr",
     });
-    expect(args.slice(0, 4)).toEqual(["-hide_banner", "-nostdin", "-loglevel", "error"]);
-    expect(args).toContain("testsrc2=size=1280x720:rate=30");
-    expect(args.join(" ")).toContain("scale_vaapi=w=640:h=360:format=nv12");
+    expect(vaapiArgs.slice(0, 4)).toEqual(["-hide_banner", "-nostdin", "-loglevel", "error"]);
+    expect(vaapiArgs).toContain("testsrc2=size=1280x720:rate=30");
+    expect(vaapiArgs[vaapiArgs.indexOf("-vf") + 1]).toBe(
+      "setfield=tff,format=nv12,hwupload,deinterlace_vaapi=mode=default:rate=frame:auto=1,scale_vaapi=w=640:h=360:format=nv12",
+    );
+
+    const qsvArgs = buildHardwareProbeArgs({
+      backend: "qsv",
+      devicePath: "/dev/dri/renderD128",
+      lowPower: false,
+    });
+    expect(qsvArgs[qsvArgs.indexOf("-vf") + 1]).toBe(
+      "setfield=tff,format=nv12,hwupload=extra_hw_frames=64,vpp_qsv=deinterlace=2,scale_qsv=w=640:h=360:format=nv12",
+    );
+
+    const nvencArgs = buildHardwareProbeArgs({ backend: "nvenc" });
+    expect(nvencArgs[nvencArgs.indexOf("-vf") + 1]).toBe(
+      "setfield=tff,format=nv12,hwupload_cuda,yadif_cuda=mode=send_frame:parity=auto:deint=interlaced,scale_cuda=w=640:h=360:format=nv12",
+    );
+  });
+
+  it("reports failure or falls back cleanly when a hardware backend lacks VPP deinterlacing support", async () => {
+    const noVppRunner = vi.fn<FfmpegProbeRunner>().mockResolvedValue({
+      ok: false,
+      stderr:
+        "[Parsed_deinterlace_vaapi_3 @ 0x55] Failed to create processing pipeline config: 1 (the requested VAEntryPoint is not supported).",
+    });
+
+    const strictFail = await probeTranscodeCapabilities({
+      mode: "vaapi",
+      fallbackPolicy: "fail",
+      runProbe: noVppRunner,
+    });
+    expect(strictFail).toMatchObject({
+      requested: "vaapi",
+      active: "vaapi",
+      fallbackPolicy: "fail",
+      fallbackActive: false,
+      ready: false,
+      reason: "encoder_unavailable",
+    });
+
+    const cpuFallback = await probeTranscodeCapabilities({
+      mode: "vaapi",
+      fallbackPolicy: "cpu",
+      runProbe: noVppRunner,
+    });
+    expect(cpuFallback).toMatchObject({
+      requested: "vaapi",
+      active: "cpu",
+      fallbackPolicy: "cpu",
+      fallbackActive: true,
+      ready: true,
+      reason: "encoder_unavailable",
+    });
+
+    const noDeintRunner = vi.fn<FfmpegProbeRunner>().mockResolvedValue({
+      ok: false,
+      stderr: "[Parsed_deinterlace_vaapi_3 @ 0x55] Deinterlacing is not supported.",
+    });
+    const autoFallback = await probeTranscodeCapabilities({
+      mode: "auto",
+      fallbackPolicy: "cpu",
+      runProbe: noDeintRunner,
+    });
+    expect(autoFallback).toMatchObject({
+      requested: "auto",
+      active: "cpu",
+      fallbackPolicy: "cpu",
+      fallbackActive: true,
+      ready: true,
+      reason: "encoder_unavailable",
+    });
+
+    const noQsvVppRunner = vi.fn<FfmpegProbeRunner>().mockResolvedValue({
+      ok: false,
+      stderr: "[Parsed_vpp_qsv_3 @ 0x55] Failed to create a qsvvpp: unsupported (-3)",
+    });
+    const qsvStrictFail = await probeTranscodeCapabilities({
+      mode: "qsv",
+      fallbackPolicy: "fail",
+      runProbe: noQsvVppRunner,
+    });
+    expect(qsvStrictFail).toMatchObject({
+      requested: "qsv",
+      active: "qsv",
+      fallbackPolicy: "fail",
+      fallbackActive: false,
+      ready: false,
+      reason: "encoder_unavailable",
+    });
+
+    const qsvCpuFallback = await probeTranscodeCapabilities({
+      mode: "qsv",
+      fallbackPolicy: "cpu",
+      runProbe: noQsvVppRunner,
+    });
+    expect(qsvCpuFallback).toMatchObject({
+      requested: "qsv",
+      active: "cpu",
+      fallbackPolicy: "cpu",
+      fallbackActive: true,
+      ready: true,
+      reason: "encoder_unavailable",
+    });
   });
 
   it("aborts immediately and stops probing further candidates when AbortSignal fires", async () => {

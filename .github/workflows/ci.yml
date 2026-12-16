@@ -100,7 +100,7 @@ jobs:
               echo "$encoders" | grep -q "$enc"
             done
             filters="$(ffmpeg -hide_banner -filters)"
-            for flt in scale_vaapi scale_qsv scale_cuda; do
+            for flt in setfield bwdif deinterlace_vaapi vpp_qsv yadif_cuda scale_vaapi scale_qsv scale_cuda; do
               echo "$filters" | grep -q "$flt"
             done
             for pkg in intel-media-va-driver-non-free i965-va-driver-shaders libmfx1 libmfx-gen1.2 mesa-va-drivers vainfo; do

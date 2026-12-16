@@ -91,7 +91,7 @@ export function buildHardwareProbeArgs(candidate: HardwareProbeCandidate): strin
         "va",
         ...syntheticInput,
         "-vf",
-        "format=nv12,hwupload,scale_vaapi=w=640:h=360:format=nv12",
+        "setfield=tff,format=nv12,hwupload,deinterlace_vaapi=mode=default:rate=frame:auto=1,scale_vaapi=w=640:h=360:format=nv12",
         "-c:v",
         "h264_vaapi",
         "-profile:v",
@@ -121,7 +121,7 @@ export function buildHardwareProbeArgs(candidate: HardwareProbeCandidate): strin
         "qsv",
         ...syntheticInput,
         "-vf",
-        "format=nv12,hwupload=extra_hw_frames=64,scale_qsv=w=640:h=360:format=nv12",
+        "setfield=tff,format=nv12,hwupload=extra_hw_frames=64,vpp_qsv=deinterlace=2,scale_qsv=w=640:h=360:format=nv12",
         "-c:v",
         "h264_qsv",
         "-profile:v",
@@ -149,7 +149,7 @@ export function buildHardwareProbeArgs(candidate: HardwareProbeCandidate): strin
         "cu",
         ...syntheticInput,
         "-vf",
-        "format=nv12,hwupload_cuda,scale_cuda=w=640:h=360:format=nv12",
+        "setfield=tff,format=nv12,hwupload_cuda,yadif_cuda=mode=send_frame:parity=auto:deint=interlaced,scale_cuda=w=640:h=360:format=nv12",
         "-c:v",
         "h264_nvenc",
         "-preset",
@@ -321,7 +321,14 @@ function classifyProbeFailure(stderr: string): {
     lower.includes("cannot load libcuda") ||
     lower.includes("libnvidia-encode") ||
     lower.includes("ffmpeg executable not found") ||
-    lower.includes("does not support")
+    lower.includes("does not support") ||
+    lower.includes("deinterlacing is not supported") ||
+    lower.includes("no usable deinterlacing mode") ||
+    lower.includes("vaentrypoint is not supported") ||
+    lower.includes("unsupported entrypoint") ||
+    (lower.includes("qsvvpp") && lower.includes("unsupported")) ||
+    (lower.includes("vpp_qsv") && lower.includes("unsupported")) ||
+    lower.includes("unsupported (-3)")
   ) {
     return { reason: "encoder_unavailable", drmDeviceBroken: false };
   }

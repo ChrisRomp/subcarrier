@@ -313,19 +313,22 @@ function buildVideoFilterComplex(
 
   switch (profile.active) {
     case "cpu":
-      prefix = "[0:v]fps=30000/1001";
+      prefix = "[0:v]bwdif=mode=send_frame:parity=auto:deint=interlaced,fps=30000/1001";
       scaleFilter = (spec) => `scale=${spec.width}:${spec.height}:flags=bicubic`;
       break;
     case "vaapi":
-      prefix = "[0:v]format=nv12|vaapi,hwupload,fps=30000/1001";
+      prefix =
+        "[0:v]format=nv12|vaapi,hwupload,deinterlace_vaapi=mode=default:rate=frame:auto=1,fps=30000/1001";
       scaleFilter = (spec) => `scale_vaapi=w=${spec.width}:h=${spec.height}:format=nv12`;
       break;
     case "qsv":
-      prefix = "[0:v]fps=30000/1001,format=nv12|qsv,hwupload=extra_hw_frames=64";
+      prefix =
+        "[0:v]format=nv12|qsv,hwupload=extra_hw_frames=64,vpp_qsv=deinterlace=2,fps=30000/1001";
       scaleFilter = (spec) => `scale_qsv=w=${spec.width}:h=${spec.height}:format=nv12`;
       break;
     case "nvenc":
-      prefix = "[0:v]fps=30000/1001,format=nv12|cuda,hwupload_cuda";
+      prefix =
+        "[0:v]format=nv12|cuda,hwupload_cuda,yadif_cuda=mode=send_frame:parity=auto:deint=interlaced,fps=30000/1001";
       scaleFilter = (spec) => `scale_cuda=w=${spec.width}:h=${spec.height}:format=nv12`;
       break;
   }
