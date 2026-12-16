@@ -5,7 +5,7 @@
 - **Container packaging & multi-arch build (`linux/arm64` + `linux/amd64`):** Verified locally on macOS Apple Silicon (Colima) and automated in GitHub Actions CI (`container-pr`).
   - Confirmed `uid=1000(node)` non-root execution.
   - Confirmed `vainfo` installed.
-  - Confirmed Debian Bookworm `linux/amd64` image installs `intel-media-va-driver-non-free`, `i965-va-driver`, `libmfx1`, `libmfx-gen1.2`, `mesa-va-drivers`, and `vainfo`.
+  - Confirmed Debian Bookworm `linux/amd64` image installs `intel-media-va-driver-non-free`, `i965-va-driver-shaders`, `libmfx1`, `libmfx-gen1.2`, `mesa-va-drivers`, and `vainfo`.
   - Confirmed stock Bookworm FFmpeg (`7:5.1.9-0+deb12u1`) exposes `h264_vaapi`, `h264_qsv`, `h264_nvenc` encoders and `scale_vaapi`, `scale_qsv`, `scale_cuda` filters.
 - **Target `linux/amd64` GPU runtime validation:** **PENDING** — not yet executed on a Linux host with `/dev/dri/renderD128` (macOS Colima's `linux/aarch64` VM does not expose Linux VA-API/QSV/NVENC GPU devices).
 

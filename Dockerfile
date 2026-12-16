@@ -39,7 +39,7 @@ RUN set -eux; \
     if [ "${arch}" = "amd64" ]; then \
       apt-get install -y --no-install-recommends \
         intel-media-va-driver-non-free \
-        i965-va-driver \
+        i965-va-driver-shaders \
         libmfx1 \
         libmfx-gen1.2; \
     fi; \

@@ -25,6 +25,7 @@ export type FfmpegProbeRunner = (
   ffmpegPath: string,
   args: readonly string[],
   timeoutMs: number,
+  signal?: AbortSignal,
 ) => Promise<FfmpegProbeResult>;
 
 export type HardwareProbeCandidate =
@@ -50,6 +51,13 @@ export interface ProbeTranscodeOptions {
   readonly ffmpegPath?: string;
   readonly timeoutMs?: number;
   readonly runProbe?: FfmpegProbeRunner;
+  readonly signal?: AbortSignal;
+}
+
+function createProbeAbortedError(): Error {
+  const error = new Error("Hardware transcode probe aborted.");
+  error.name = "AbortError";
+  return error;
 }
 
 export function buildHardwareProbeArgs(candidate: HardwareProbeCandidate): string[] {
@@ -58,7 +66,7 @@ export function buildHardwareProbeArgs(candidate: HardwareProbeCandidate): strin
     "-f",
     "lavfi",
     "-i",
-    "testsrc2=size=640x360:rate=30",
+    "testsrc2=size=1280x720:rate=30",
     "-frames:v",
     "2",
   ];
@@ -73,7 +81,7 @@ export function buildHardwareProbeArgs(candidate: HardwareProbeCandidate): strin
       const rateControlArgs =
         candidate.rateControl === "vbr"
           ? ["-rc_mode", "VBR", "-b:v", "1500k", "-maxrate", "1800k", "-bufsize", "3000k"]
-          : ["-rc_mode", "CQP", "-qp", "24"];
+          : ["-rc_mode", "CQP", "-qp", "24", "-b:v", "1500k"];
       return [
         ...baseArgs,
         "-init_hw_device",
@@ -171,7 +179,11 @@ export function defaultRunFfmpegProbe(
   ffmpegPath: string,
   args: readonly string[],
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<FfmpegProbeResult> {
+  if (signal?.aborted) {
+    return Promise.resolve({ ok: false, stderr: "FFmpeg probe aborted" });
+  }
   return new Promise((resolve) => {
     execFile(
       ffmpegPath,
@@ -181,6 +193,7 @@ export function defaultRunFfmpegProbe(
         killSignal: "SIGKILL",
         maxBuffer: 64 * 1024,
         windowsHide: true,
+        ...(signal ? { signal } : {}),
       },
       (error, _stdout, stderr) => {
         if (!error) {
@@ -188,6 +201,10 @@ export function defaultRunFfmpegProbe(
           return;
         }
         const errCode = (error as NodeJS.ErrnoException).code;
+        if (error.name === "AbortError" || errCode === "ABORT_ERR" || signal?.aborted) {
+          resolve({ ok: false, stderr: "FFmpeg probe aborted" });
+          return;
+        }
         if (errCode === "ENOENT") {
           resolve({ ok: false, stderr: "ffmpeg executable not found" });
           return;
@@ -303,12 +320,18 @@ export async function probeTranscodeCapabilities(
   let lastDiagnostic = "";
 
   for (const candidate of candidates) {
+    if (options.signal?.aborted) {
+      throw createProbeAbortedError();
+    }
     if (drmBroken && (candidate.backend === "vaapi" || candidate.backend === "qsv")) {
       continue;
     }
 
     const args = buildHardwareProbeArgs(candidate);
-    const result = await runProbe(ffmpegPath, args, timeoutMs);
+    const result = await runProbe(ffmpegPath, args, timeoutMs, options.signal);
+    if (options.signal?.aborted) {
+      throw createProbeAbortedError();
+    }
     if (result.ok) {
       if (candidate.backend === "vaapi") {
         return {

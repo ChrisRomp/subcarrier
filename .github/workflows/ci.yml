@@ -103,7 +103,7 @@ jobs:
             for flt in scale_vaapi scale_qsv scale_cuda; do
               echo "$filters" | grep -q "$flt"
             done
-            for pkg in intel-media-va-driver-non-free i965-va-driver libmfx1 libmfx-gen1.2 mesa-va-drivers vainfo; do
+            for pkg in intel-media-va-driver-non-free i965-va-driver-shaders libmfx1 libmfx-gen1.2 mesa-va-drivers vainfo; do
               dpkg -s "$pkg" | grep -q "^Status: install ok installed$"
             done
           '

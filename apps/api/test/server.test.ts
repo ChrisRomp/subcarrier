@@ -373,7 +373,9 @@ describe("startServer", () => {
       streamLogger.warn("hardware transcode failed before readiness; retrying with cpu fallback", {
         leaseId: "lease-secret-1",
         failedBackend: "vaapi",
-        stderrTail: "VA-API encode failed",
+        error: "FFmpeg exited before HLS readiness (generation=gen-secret-2, code=1, signal=null).",
+        stderrTail:
+          "VA-API encode failed writing /tmp/subcarrier/hls/gen-secret-2/720p/seg_00001.ts for /hls/lease-secret-1/gen-secret-2/master.m3u8",
       });
       streamLogger.error("stream stopped unexpectedly");
 
@@ -382,7 +384,13 @@ describe("startServer", () => {
         "stream retuned",
       );
       expect(warnSpy).toHaveBeenCalledWith(
-        { failedBackend: "vaapi", stderrTail: "VA-API encode failed" },
+        {
+          failedBackend: "vaapi",
+          error:
+            "FFmpeg exited before HLS readiness (generation=<REDACTED_GENERATION_ID>, code=1, signal=null).",
+          stderrTail:
+            "VA-API encode failed writing <REDACTED_GENERATION_PATH> for /hls/<REDACTED_LEASE>/<REDACTED_GENERATION>/master.m3u8",
+        },
         "hardware transcode failed before readiness; retrying with cpu fallback",
       );
       expect(errorSpy).toHaveBeenCalledWith("stream stopped unexpectedly");

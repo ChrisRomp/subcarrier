@@ -437,8 +437,11 @@ describe("ffmpeg-command", () => {
       expect(args[args.indexOf("-qp:v:0") + 1]).toBe("23");
       expect(args[args.indexOf("-qp:v:1") + 1]).toBe("25");
       expect(args[args.indexOf("-qp:v:2") + 1]).toBe("27");
-      expect(args).not.toContain("-b:v:0");
+      expect(args[args.indexOf("-b:v:0") + 1]).toBe("2800k");
+      expect(args[args.indexOf("-b:v:1") + 1]).toBe("1500k");
+      expect(args[args.indexOf("-b:v:2") + 1]).toBe("800k");
       expect(args).not.toContain("-maxrate:v:0");
+      expect(args).not.toContain("-bufsize:v:0");
     });
 
     it("builds QSV arguments using VA-API device derivation, scale_qsv, and h264_qsv", () => {

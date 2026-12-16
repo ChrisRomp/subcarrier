@@ -126,6 +126,22 @@ function assertNonNegativeInt(name: string, value: number): number {
   return value;
 }
 
+const FALLBACK_HLS_CAPABILITY_URL_RE = /(^|[\s"'=(])\/hls\/[^/\s"'?]+\/[^/\s"'?]+/g;
+const FALLBACK_GENERATION_PATH_RE =
+  /[^\s"'=:;,()]*[/\\]gen-[A-Za-z0-9_-]+(?:[/\\][^\s"'=:;,()]*)?/g;
+const FALLBACK_GENERATION_ID_RE = /\bgen-[A-Za-z0-9_-]+\b/g;
+
+function redactFallbackDiagnostic(text: string, leaseId: string): string {
+  let sanitized = text
+    .replace(FALLBACK_HLS_CAPABILITY_URL_RE, "$1/hls/<REDACTED_LEASE>/<REDACTED_GENERATION>")
+    .replace(FALLBACK_GENERATION_PATH_RE, "<REDACTED_GENERATION_PATH>")
+    .replace(FALLBACK_GENERATION_ID_RE, "<REDACTED_GENERATION_ID>");
+  if (leaseId.length > 0) {
+    sanitized = sanitized.replaceAll(leaseId, "<REDACTED_LEASE_ID>");
+  }
+  return sanitized;
+}
+
 export class FfmpegHlsManager {
   private readonly tunerBaseUrl: string;
   private readonly ffmpegPath: string;
@@ -143,9 +159,12 @@ export class FfmpegHlsManager {
   private readonly randomHex?: () => string;
   private readonly onUnexpectedExit?: (event: UnexpectedStreamExitEvent) => void | Promise<void>;
   private readonly onConfirmedStop?: (event: ConfirmedStreamStopEvent) => void | Promise<void>;
-  private readonly resolveTranscodeProfileFn?: () => Promise<ResolvedTranscodeProfile>;
+  private readonly resolveTranscodeProfileFn?: (
+    signal?: AbortSignal,
+  ) => Promise<ResolvedTranscodeProfile>;
   private resolvedTranscodeProfile: ResolvedTranscodeProfile | null;
   private transcodeProfilePromise: Promise<ResolvedTranscodeProfile> | null = null;
+  private transcodeProbeAbortController: AbortController | null = null;
 
   private readonly activeLeases = new Map<string, ActiveGeneration>();
   private readonly retiredGenerations = new Map<string, ActiveGeneration>();
@@ -248,13 +267,28 @@ export class FfmpegHlsManager {
       this.resolvedTranscodeProfile = DEFAULT_CPU_TRANSCODE_PROFILE;
       return this.resolvedTranscodeProfile;
     }
+    if (this.shuttingDown) {
+      throw new StreamConflictError("Stream manager is shutting down.");
+    }
     if (!this.transcodeProfilePromise) {
-      this.transcodeProfilePromise = this.resolveTranscodeProfileFn()
+      const abortController = new AbortController();
+      this.transcodeProbeAbortController = abortController;
+      this.transcodeProfilePromise = this.resolveTranscodeProfileFn(abortController.signal)
         .then((profile) => {
+          if (this.transcodeProbeAbortController === abortController) {
+            this.transcodeProbeAbortController = null;
+          }
+          if (this.shuttingDown || abortController.signal.aborted) {
+            this.transcodeProfilePromise = null;
+            throw new StreamConflictError("Stream manager is shutting down.");
+          }
           this.resolvedTranscodeProfile = profile;
           return profile;
         })
         .catch((err) => {
+          if (this.transcodeProbeAbortController === abortController) {
+            this.transcodeProbeAbortController = null;
+          }
           this.transcodeProfilePromise = null;
           throw err;
         });
@@ -477,6 +511,12 @@ export class FfmpegHlsManager {
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
 
+    const inFlightProbe = this.transcodeProfilePromise;
+    if (this.transcodeProbeAbortController) {
+      this.transcodeProbeAbortController.abort();
+      this.transcodeProbeAbortController = null;
+    }
+
     for (const record of this.lingeringWatchers.keys()) {
       this.cancelLingeringRetryTimer(record);
     }
@@ -555,6 +595,7 @@ export class FfmpegHlsManager {
       ...unscheduledRetiredDirs.map(async (dirPath) => {
         await this.removeDirectorySafe(dirPath);
       }),
+      ...(inFlightProbe ? [inFlightProbe.catch(() => undefined)] : []),
     ]);
 
     const firstFailure = stopResults.find(
@@ -632,8 +673,8 @@ export class FfmpegHlsManager {
         tunerId: request.tunerId,
         channel: request.channel,
         failedBackend: resolvedProfile.active,
-        error: err.message,
-        stderrTail: err.stderrTail,
+        error: redactFallbackDiagnostic(err.message, leaseId),
+        stderrTail: redactFallbackDiagnostic(err.stderrTail, leaseId),
       });
       return this.launchGenerationAttempt(leaseId, request, cpuFallbackProfile);
     }

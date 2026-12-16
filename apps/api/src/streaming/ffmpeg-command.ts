@@ -390,7 +390,12 @@ function buildVideoEncoderArgs(
           ? [
               "-rc_mode",
               "CQP",
-              ...specs.flatMap((spec, index) => [`-qp:v:${index}`, String(spec.cqpQp)]),
+              ...specs.flatMap((spec, index) => [
+                `-qp:v:${index}`,
+                String(spec.cqpQp),
+                `-b:v:${index}`,
+                spec.videoBitrate,
+              ]),
             ]
           : ["-rc_mode", "VBR", ...buildPerVariantBitrateArgs(specs)];
       return [

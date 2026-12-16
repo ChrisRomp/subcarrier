@@ -52,6 +52,31 @@ const STREAM_LOG_SENSITIVE_KEYS = new Set([
   "masterPlaylistPath",
 ]);
 
+const STREAM_LOG_HLS_CAPABILITY_URL_RE = /(^|[\s"'=(])\/hls\/[^/\s"'?]+\/[^/\s"'?]+/g;
+const STREAM_LOG_GENERATION_PATH_RE =
+  /[^\s"'=:;,()]*[/\\]gen-[A-Za-z0-9_-]+(?:[/\\][^\s"'=:;,()]*)?/g;
+const STREAM_LOG_GENERATION_ID_RE = /\bgen-[A-Za-z0-9_-]+\b/g;
+
+function sanitizeStreamLogString(value: string): string {
+  return value
+    .replace(STREAM_LOG_HLS_CAPABILITY_URL_RE, "$1/hls/<REDACTED_LEASE>/<REDACTED_GENERATION>")
+    .replace(STREAM_LOG_GENERATION_PATH_RE, "<REDACTED_GENERATION_PATH>")
+    .replace(STREAM_LOG_GENERATION_ID_RE, "<REDACTED_GENERATION_ID>");
+}
+
+function sanitizeStreamLogValue(value: unknown): unknown {
+  if (typeof value === "string") {
+    return sanitizeStreamLogString(value);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeStreamLogValue(item));
+  }
+  if (value !== null && typeof value === "object") {
+    return sanitizeStreamLogMeta(value as Record<string, unknown>);
+  }
+  return value;
+}
+
 function sanitizeStreamLogMeta(
   meta: Record<string, unknown> | undefined,
 ): Record<string, unknown> | undefined {
@@ -64,7 +89,7 @@ function sanitizeStreamLogMeta(
     if (STREAM_LOG_SENSITIVE_KEYS.has(key)) {
       continue;
     }
-    filtered[key] = value;
+    filtered[key] = sanitizeStreamLogValue(value);
     hasKeys = true;
   }
   return hasKeys ? filtered : undefined;

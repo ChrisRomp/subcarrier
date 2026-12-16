@@ -311,6 +311,7 @@ describe("createRuntimeFromEnv", () => {
       mode: "vaapi",
       fallbackPolicy: "fail",
       devicePath: "/dev/dri/renderD129",
+      signal: expect.any(AbortSignal),
     });
     expect(p1).toEqual(p2);
     expect(runtime.getTranscodeProfile?.()).toEqual(p1);

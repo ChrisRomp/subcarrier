@@ -233,12 +233,13 @@ export function createRuntime(
     ffmpegPath: config.ffmpegBin,
     hlsOutputRoot: config.hlsRoot,
     defaultTranscodeProfile: config.hdhrTranscodeProfile,
-    resolveTranscodeProfile: () =>
+    resolveTranscodeProfile: (signal) =>
       probeTranscode({
         ffmpegPath: config.ffmpegBin,
         mode: config.transcodeHwAccel,
         fallbackPolicy: config.transcodeHwFallback,
         devicePath: config.transcodeHwDevice,
+        ...(signal ? { signal } : {}),
       }),
     readinessTimeoutMs: config.streamOpenTimeoutMs,
     ...(options.logger ? { logger: options.logger } : {}),

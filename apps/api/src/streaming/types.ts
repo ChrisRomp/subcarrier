@@ -202,7 +202,7 @@ export interface FfmpegHlsManagerOptions {
   hlsOutputRoot?: string;
   defaultTranscodeProfile?: TranscodeProfile | null;
   transcodeProfile?: ResolvedTranscodeProfile;
-  resolveTranscodeProfile?: () => Promise<ResolvedTranscodeProfile>;
+  resolveTranscodeProfile?: (signal?: AbortSignal) => Promise<ResolvedTranscodeProfile>;
   readinessTimeoutMs?: number;
   readinessPollIntervalMs?: number;
   stopGraceMs?: number;

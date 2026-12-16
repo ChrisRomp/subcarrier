@@ -48,6 +48,7 @@ describe("probeTranscodeCapabilities", () => {
     const [bin, args] = runProbe.mock.calls[0]!;
     expect(bin).toBe("/usr/bin/ffmpeg");
     expect(args).toContain("vaapi=va:/dev/dri/renderD128");
+    expect(args).toContain("testsrc2=size=1280x720:rate=30");
     expect(args).toContain("h264_vaapi");
     expect(args).toContain("-frames:v");
     expect(args).toContain("null");
@@ -119,7 +120,9 @@ describe("probeTranscodeCapabilities", () => {
     expect(winningArgs).toContain("-low_power");
     expect(winningArgs).toContain("CQP");
     expect(winningArgs).toContain("-qp");
-    expect(winningArgs).not.toContain("-b:v");
+    expect(winningArgs).toContain("-b:v");
+    expect(winningArgs).not.toContain("-maxrate");
+    expect(winningArgs).not.toContain("-bufsize");
   });
 
   it("short-circuits DRM retries when device is unavailable and respects fail vs cpu fallback", async () => {
@@ -323,7 +326,7 @@ describe("probeTranscodeCapabilities", () => {
     expect(profile.diagnostic).toContain("<REDACTED_URL>");
   });
 
-  it("exports buildHardwareProbeArgs with safe non-interactive flags", () => {
+  it("exports buildHardwareProbeArgs with safe non-interactive flags and 1280x720 -> 640x360 scaling", () => {
     const args = buildHardwareProbeArgs({
       backend: "vaapi",
       devicePath: "/dev/dri/renderD128",
@@ -331,6 +334,27 @@ describe("probeTranscodeCapabilities", () => {
       rateControl: "vbr",
     });
     expect(args.slice(0, 4)).toEqual(["-hide_banner", "-nostdin", "-loglevel", "error"]);
+    expect(args).toContain("testsrc2=size=1280x720:rate=30");
+    expect(args.join(" ")).toContain("scale_vaapi=w=640:h=360:format=nv12");
+  });
+
+  it("aborts immediately and stops probing further candidates when AbortSignal fires", async () => {
+    const controller = new AbortController();
+    const runProbe = vi.fn<FfmpegProbeRunner>(async (_bin, _args, _timeoutMs, signal) => {
+      expect(signal).toBe(controller.signal);
+      controller.abort();
+      return { ok: false, stderr: "aborted" };
+    });
+
+    await expect(
+      probeTranscodeCapabilities({
+        mode: "auto",
+        fallbackPolicy: "cpu",
+        runProbe,
+        signal: controller.signal,
+      }),
+    ).rejects.toMatchObject({ name: "AbortError" });
+    expect(runProbe).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -386,5 +410,21 @@ describe("defaultRunFfmpegProbe", () => {
     );
     expect(result.ok).toBe(false);
     expect(result.stderr.length).toBeGreaterThan(0);
+  });
+
+  it("kills a running subprocess promptly when AbortSignal is aborted", async () => {
+    const controller = new AbortController();
+    const startedAt = Date.now();
+    const probePromise = defaultRunFfmpegProbe(
+      process.execPath,
+      ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
+      10_000,
+      controller.signal,
+    );
+    setTimeout(() => controller.abort(), 50);
+    const result = await probePromise;
+    const elapsedMs = Date.now() - startedAt;
+    expect(result).toEqual({ ok: false, stderr: "FFmpeg probe aborted" });
+    expect(elapsedMs).toBeLessThan(3_000);
   });
 });

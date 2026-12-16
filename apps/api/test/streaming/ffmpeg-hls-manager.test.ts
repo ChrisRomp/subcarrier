@@ -236,7 +236,7 @@ function createHarness(overrides?: {
   onConfirmedStop?: (event: ConfirmedStreamStopEvent) => void | Promise<void>;
   cleanupGraceMs?: number;
   transcodeProfile?: ResolvedTranscodeProfile;
-  resolveTranscodeProfile?: () => Promise<ResolvedTranscodeProfile>;
+  resolveTranscodeProfile?: (signal?: AbortSignal) => Promise<ResolvedTranscodeProfile>;
 }) {
   const clock = new FakeClock();
   const fs = new MemoryFs();
@@ -3083,7 +3083,9 @@ describe("FfmpegHlsManager", () => {
     expect(gen2.generationDir).not.toBe(gen1.generationDir);
 
     // Fail the HW replacement before readiness -> triggers single CPU fallback retry (gen3).
-    gen2.child.stderr.write("VA-API retune decode error on http://192.168.77.42:5004/tuner0/v5.1\n");
+    gen2.child.stderr.write(
+      `VA-API retune decode error on http://192.168.77.42:5004/tuner0/v5.1 writing ${gen2.generationDir}/720p/seg_00001.ts\n`,
+    );
     gen2.child.emitExit(1, null);
     await flushMicrotasks();
 
@@ -3120,7 +3122,14 @@ describe("FfmpegHlsManager", () => {
       (entry) => entry.level === "warn" && entry.message.includes("cpu fallback"),
     );
     expect(warnLog).toBeDefined();
-    expect(JSON.stringify(warnLog)).not.toContain("192.168.77.42");
+    const warnError = String(warnLog?.meta?.error ?? "");
+    const warnStderr = String(warnLog?.meta?.stderrTail ?? "");
+    expect(warnError).toContain("<REDACTED_GENERATION_ID>");
+    expect(warnError).not.toMatch(/\bgen-[A-Za-z0-9_-]+\b/);
+    expect(warnStderr).not.toContain("192.168.77.42");
+    expect(warnStderr).not.toContain(gen2.generationDir);
+    expect(warnStderr).not.toMatch(/\bgen-[A-Za-z0-9_-]+\b/);
+    expect(warnStderr).toContain("<REDACTED_GENERATION_PATH>");
 
     // Retired gen1 remains accessible during cleanupGraceMs (10_000ms), then is cleaned up.
     expect(manager.status("lease-retune-hw-fallback", status1.generationId)).toMatchObject({
@@ -3391,5 +3400,56 @@ describe("FfmpegHlsManager", () => {
     // Shutdown guard must prevent spawning a CPU replacement.
     expect(spawnCalls).toHaveLength(1);
     expect(manager.getOccupiedTuners()).toEqual([]);
+  });
+
+  it("aborts and awaits an in-flight resolveTranscodeProfile probe during shutdown()", async () => {
+    let observedSignal: AbortSignal | undefined;
+    let releaseProbe!: () => void;
+    let probeSettled = false;
+
+    const { spawnCalls, manager } = createHarness({
+      resolveTranscodeProfile: (signal) => {
+        observedSignal = signal;
+        return new Promise<ResolvedTranscodeProfile>((_resolve, reject) => {
+          releaseProbe = () => {
+            probeSettled = true;
+            const err = new Error("Hardware transcode probe aborted.");
+            err.name = "AbortError";
+            reject(err);
+          };
+        });
+      },
+    });
+
+    const startPromise = manager.start({
+      leaseId: "lease-abort-probe",
+      tunerId: "tuner0",
+      channel: "2.1",
+      variants: ["720p"],
+    });
+    const startRejection = expect(startPromise).rejects.toMatchObject({ name: "AbortError" });
+    await flushMicrotasks();
+
+    expect(observedSignal).toBeDefined();
+    expect(observedSignal?.aborted).toBe(false);
+    expect(spawnCalls).toHaveLength(0);
+
+    let shutdownCompleted = false;
+    const shutdownPromise = manager.shutdown().then(() => {
+      shutdownCompleted = true;
+    });
+    await flushMicrotasks();
+
+    expect(observedSignal?.aborted).toBe(true);
+    expect(shutdownCompleted).toBe(false);
+
+    releaseProbe();
+    await startRejection;
+    await shutdownPromise;
+
+    expect(probeSettled).toBe(true);
+    expect(shutdownCompleted).toBe(true);
+    expect(manager.getTranscodeProfile()).toBeNull();
+    expect(spawnCalls).toHaveLength(0);
   });
 });
