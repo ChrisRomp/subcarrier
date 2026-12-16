@@ -23,6 +23,86 @@ export const TRANSCODE_PROFILES = HDHR_TRANSCODE_PROFILES;
 
 export type TranscodeProfile = HdhrTranscodeProfile;
 
+export const TRANSCODE_HW_ACCEL_MODES = ["cpu", "auto", "vaapi", "qsv", "nvenc"] as const;
+export type TranscodeHwAccelMode = (typeof TRANSCODE_HW_ACCEL_MODES)[number];
+
+export type ResolvedTranscodeBackend = "cpu" | "vaapi" | "qsv" | "nvenc";
+
+export const TRANSCODE_HW_FALLBACK_POLICIES = ["cpu", "fail"] as const;
+export type TranscodeHwFallbackPolicy = (typeof TRANSCODE_HW_FALLBACK_POLICIES)[number];
+
+export const DEFAULT_TRANSCODE_HW_DEVICE = "/dev/dri/renderD128";
+
+const SAFE_HW_DEVICE_PATH_RE = /^\/dev(?:\/[A-Za-z0-9._-]+)+$/;
+
+export function isValidHwDevicePath(raw: string): boolean {
+  if (!SAFE_HW_DEVICE_PATH_RE.test(raw)) {
+    return false;
+  }
+  const segments = raw.slice("/dev/".length).split("/");
+  return segments.every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
+}
+
+export function resolveDefaultHwFallback(
+  mode: TranscodeHwAccelMode,
+): TranscodeHwFallbackPolicy {
+  return mode === "cpu" || mode === "auto" ? "cpu" : "fail";
+}
+
+export type VaapiRateControlMode = "vbr" | "cqp";
+
+export type TranscodeProbeFailureReason =
+  | "device_unavailable"
+  | "encoder_unavailable"
+  | "probe_failed";
+
+export interface VaapiResolvedOptions {
+  readonly lowPower: boolean;
+  readonly rateControl: VaapiRateControlMode;
+}
+
+export interface QsvResolvedOptions {
+  readonly lowPower: boolean;
+}
+
+export interface ResolvedTranscodeProfile {
+  readonly requested: TranscodeHwAccelMode;
+  readonly active: ResolvedTranscodeBackend;
+  readonly fallbackPolicy: TranscodeHwFallbackPolicy;
+  readonly fallbackActive: boolean;
+  readonly ready: boolean;
+  readonly devicePath?: string;
+  readonly vaapi?: VaapiResolvedOptions;
+  readonly qsv?: QsvResolvedOptions;
+  readonly reason?: TranscodeProbeFailureReason;
+  /** Redacted diagnostic summary for server logs only; never expose in HTTP JSON. */
+  readonly diagnostic?: string;
+}
+
+export interface PublicTranscodeStatus {
+  readonly requested: TranscodeHwAccelMode;
+  readonly active: ResolvedTranscodeBackend;
+  readonly fallbackActive: boolean;
+}
+
+export function toPublicTranscodeStatus(
+  profile: ResolvedTranscodeProfile,
+): PublicTranscodeStatus {
+  return {
+    requested: profile.requested,
+    active: profile.active,
+    fallbackActive: profile.fallbackActive,
+  };
+}
+
+export const DEFAULT_CPU_TRANSCODE_PROFILE: ResolvedTranscodeProfile = Object.freeze({
+  requested: "cpu",
+  active: "cpu",
+  fallbackPolicy: "cpu",
+  fallbackActive: false,
+  ready: true,
+});
+
 export type StreamState = "starting" | "running" | "stopping" | "stopped" | "failed";
 
 export interface StartStreamRequest {
@@ -173,5 +253,21 @@ export class StreamStopError extends Error {
     super(message);
     this.name = "StreamStopError";
     this.pid = pid;
+  }
+}
+
+export class TranscodeUnavailableError extends Error {
+  readonly requested: TranscodeHwAccelMode;
+  readonly reason: TranscodeProbeFailureReason;
+
+  constructor(
+    message: string,
+    requested: TranscodeHwAccelMode = "auto",
+    reason: TranscodeProbeFailureReason = "probe_failed",
+  ) {
+    super(message);
+    this.name = "TranscodeUnavailableError";
+    this.requested = requested;
+    this.reason = reason;
   }
 }

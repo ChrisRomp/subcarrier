@@ -21,18 +21,36 @@ export {
 } from "./ffmpeg-command.js";
 export { FfmpegHlsManager, createFfmpegHlsManager } from "./ffmpeg-hls-manager.js";
 export { FfmpegStreamDriver, createFfmpegStreamDriver } from "./ffmpeg-stream-driver.js";
+export {
+  DEFAULT_HW_PROBE_TIMEOUT_MS,
+  buildHardwareProbeArgs,
+  defaultRunFfmpegProbe,
+  probeTranscodeCapabilities,
+  type FfmpegProbeResult,
+  type FfmpegProbeRunner,
+  type HardwareProbeCandidate,
+  type ProbeTranscodeOptions,
+} from "./hw-probe.js";
 export { checkGenerationReady, extractFirstSegmentName } from "./readiness.js";
 export { BoundedStderrBuffer, DEFAULT_MAX_STDERR_BYTES } from "./stderr-buffer.js";
 export {
+  DEFAULT_CPU_TRANSCODE_PROFILE,
+  DEFAULT_TRANSCODE_HW_DEVICE,
   HDHR_TRANSCODE_PROFILES,
   StreamConflictError,
   StreamNotFoundError,
   StreamReadinessError,
   StreamStopError,
   StreamValidationError,
+  TRANSCODE_HW_ACCEL_MODES,
+  TRANSCODE_HW_FALLBACK_POLICIES,
   TRANSCODE_PROFILES,
+  TranscodeUnavailableError,
   isHdhrTranscodeProfile,
   isHlsVariant,
+  isValidHwDevicePath,
+  resolveDefaultHwFallback,
+  toPublicTranscodeStatus,
   type ChildProcessLike,
   type Clock,
   type ConfirmedStreamStopEvent,
@@ -40,6 +58,10 @@ export {
   type FsHelpers,
   type HdhrTranscodeProfile,
   type HlsVariant,
+  type PublicTranscodeStatus,
+  type QsvResolvedOptions,
+  type ResolvedTranscodeBackend,
+  type ResolvedTranscodeProfile,
   type RetuneStreamRequest,
   type SpawnFn,
   type SpawnOptionsLike,
@@ -48,6 +70,11 @@ export {
   type StreamState,
   type StreamStatus,
   type TimerHandle,
+  type TranscodeHwAccelMode,
+  type TranscodeHwFallbackPolicy,
+  type TranscodeProbeFailureReason,
   type TranscodeProfile,
   type UnexpectedStreamExitEvent,
+  type VaapiRateControlMode,
+  type VaapiResolvedOptions,
 } from "./types.js";

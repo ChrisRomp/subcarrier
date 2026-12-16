@@ -1,5 +1,24 @@
 import { z } from "zod";
 import { HDHR_TRANSCODE_PROFILES, type HdhrTranscodeProfile } from "./sessions/types.js";
+import {
+  DEFAULT_TRANSCODE_HW_DEVICE,
+  TRANSCODE_HW_ACCEL_MODES,
+  TRANSCODE_HW_FALLBACK_POLICIES,
+  isValidHwDevicePath,
+  resolveDefaultHwFallback,
+  type TranscodeHwAccelMode,
+  type TranscodeHwFallbackPolicy,
+} from "./streaming/types.js";
+
+export {
+  DEFAULT_TRANSCODE_HW_DEVICE,
+  TRANSCODE_HW_ACCEL_MODES,
+  TRANSCODE_HW_FALLBACK_POLICIES,
+  isValidHwDevicePath,
+  resolveDefaultHwFallback,
+  type TranscodeHwAccelMode,
+  type TranscodeHwFallbackPolicy,
+};
 
 const serverConfigSchema = z.object({
   HOST: z.string().trim().min(1).default("0.0.0.0"),
@@ -9,27 +28,6 @@ const serverConfigSchema = z.object({
 const CHANNEL_NUMBER_RE = /^[0-9]+(?:\.[0-9]+)?$/;
 export const DEFAULT_CHANNEL_FILTERS = ["favorites", "all"] as const;
 export type DefaultChannelFilter = (typeof DEFAULT_CHANNEL_FILTERS)[number];
-export const TRANSCODE_HW_ACCEL_MODES = ["cpu", "auto", "vaapi", "qsv", "nvenc"] as const;
-export type TranscodeHwAccelMode = (typeof TRANSCODE_HW_ACCEL_MODES)[number];
-export const TRANSCODE_HW_FALLBACK_POLICIES = ["cpu", "fail"] as const;
-export type TranscodeHwFallbackPolicy = (typeof TRANSCODE_HW_FALLBACK_POLICIES)[number];
-export const DEFAULT_TRANSCODE_HW_DEVICE = "/dev/dri/renderD128";
-
-const SAFE_HW_DEVICE_PATH_RE = /^\/dev(?:\/[A-Za-z0-9._-]+)+$/;
-
-export function isValidHwDevicePath(raw: string): boolean {
-  if (!SAFE_HW_DEVICE_PATH_RE.test(raw)) {
-    return false;
-  }
-  const segments = raw.slice("/dev/".length).split("/");
-  return segments.every((segment) => segment.length > 0 && segment !== "." && segment !== "..");
-}
-
-export function resolveDefaultHwFallback(
-  mode: TranscodeHwAccelMode,
-): TranscodeHwFallbackPolicy {
-  return mode === "cpu" || mode === "auto" ? "cpu" : "fail";
-}
 // Minimum headroom after STREAM_HEARTBEAT_INTERVAL_MS before STREAM_IDLE_TIMEOUT_MS:
 // 5s initial heartbeat timeout + 2s quick retry delay + 5s retry deadline + 1s safety margin.
 const MIN_HEARTBEAT_IDLE_HEADROOM_MS = 13_000;
