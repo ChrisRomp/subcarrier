@@ -100,8 +100,8 @@ By default (`TRANSCODE_HW_ACCEL=cpu`), Subcarrier uses software `libx264` encodi
 
 On Linux hosts with a supported GPU, you can opt into hardware acceleration with `TRANSCODE_HW_ACCEL`:
 
-- `vaapi`: Linux VA-API (`h264_vaapi` + `deinterlace_vaapi` + `scale_vaapi`) for Intel (`iHD`/`i965`) and AMD (`Mesa`) GPUs via `/dev/dri/renderD128`. Startup probing verifies VPP deinterlacing and automatically negotiates low-power (`-low_power 1`) and rate-control (`VBR` vs `CQP`) modes so hosts without Intel HuC firmware still work.
-- `qsv`: Intel Quick Sync Video (`h264_qsv` + `vpp_qsv` + `scale_qsv`), derived from VA-API on `linux/amd64`.
+- `vaapi`: Linux VA-API (`h264_vaapi` + `deinterlace_vaapi=mode=bob:rate=frame:auto=1` + `scale_vaapi`) for Intel (`iHD`/`i965`) and AMD (`Mesa`) GPUs via `/dev/dri/renderD128`. Uses explicit `bob` deinterlacing (with `auto=1` progressive passthrough) to avoid the silent no-op in `mode=default`/`motion_adaptive` on Intel `iHD` + Debian 12 FFmpeg 5.1. Startup probing checks that the VPP deinterlacing pipeline runs (without inspecting rendered output) and negotiates low-power (`-low_power 1`) and rate-control (`VBR` vs `CQP`) modes so hosts without Intel HuC firmware still work.
+- `qsv`: Intel Quick Sync Video (`h264_qsv` + `scale_qsv`) on `linux/amd64`, using VA-API hardware decode + `deinterlace_vaapi=mode=bob:rate=frame:auto=1` and zero-copy `hwmap=derive_device=qsv` frame mapping (avoiding Debian 12 `vpp_qsv` crashes on ATSC 3:2 soft-telecine streams and surface-padding vertical squish). Unsupported codecs automatically fall back to software decode via `hwupload` (with a pre-readiness software-decode retry that preserves `h264_qsv` encoding if VA-API decode fails before startup).
 - `nvenc`: NVIDIA NVENC (`h264_nvenc` + `yadif_cuda` + `scale_cuda`) with the NVIDIA Container Toolkit.
 - `auto`: Probes `vaapi`, `qsv`, then `nvenc` at startup and falls back to `cpu` if none succeed.
 

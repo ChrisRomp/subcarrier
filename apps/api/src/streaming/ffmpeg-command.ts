@@ -283,20 +283,33 @@ function buildHwInputArgs(profile: ResolvedTranscodeProfile): string[] {
         "-hwaccel",
         "vaapi",
         "-hwaccel_device",
-        devicePath,
+        "va",
         "-hwaccel_output_format",
         "vaapi",
       ];
     }
     case "qsv": {
       const devicePath = resolveValidatedDevicePath(profile);
-      return [
+      const hwDecode = profile.qsv?.hwDecode ?? true;
+      const baseDeviceArgs = [
         "-init_hw_device",
         `vaapi=va:${devicePath}`,
-        "-init_hw_device",
-        "qsv=qsv@va",
         "-filter_hw_device",
-        "qsv",
+        "va",
+      ];
+      if (!hwDecode) {
+        return baseDeviceArgs;
+      }
+      return [
+        ...baseDeviceArgs,
+        "-hwaccel",
+        "vaapi",
+        "-hwaccel_device",
+        "va",
+        "-hwaccel_output_format",
+        "vaapi",
+        "-extra_hw_frames",
+        "64",
       ];
     }
     case "nvenc":
@@ -318,12 +331,12 @@ function buildVideoFilterComplex(
       break;
     case "vaapi":
       prefix =
-        "[0:v]format=nv12|vaapi,hwupload,deinterlace_vaapi=mode=default:rate=frame:auto=1,fps=30000/1001";
+        "[0:v]format=nv12|vaapi,hwupload,deinterlace_vaapi=mode=bob:rate=frame:auto=1,fps=30000/1001";
       scaleFilter = (spec) => `scale_vaapi=w=${spec.width}:h=${spec.height}:format=nv12`;
       break;
     case "qsv":
       prefix =
-        "[0:v]format=nv12|qsv,hwupload=extra_hw_frames=64,vpp_qsv=deinterlace=2,fps=30000/1001";
+        "[0:v]format=nv12|vaapi,hwupload=extra_hw_frames=64,deinterlace_vaapi=mode=bob:rate=frame:auto=1,hwmap=derive_device=qsv,format=qsv,fps=30000/1001";
       scaleFilter = (spec) => `scale_qsv=w=${spec.width}:h=${spec.height}:format=nv12`;
       break;
     case "nvenc":

@@ -56,7 +56,7 @@ describe("probeTranscodeCapabilities", () => {
     expect(args).toContain("-frames:v");
     expect(args).toContain("null");
     expect(args[args.indexOf("-vf") + 1]).toBe(
-      "setfield=tff,format=nv12,hwupload,deinterlace_vaapi=mode=default:rate=frame:auto=1,scale_vaapi=w=640:h=360:format=nv12",
+      "setfield=tff,format=nv12,hwupload,deinterlace_vaapi=mode=bob:rate=frame:auto=1,scale_vaapi=w=640:h=360:format=nv12",
     );
     expect(args).not.toContain("-low_power");
     expect(args).toContain("VBR");
@@ -204,11 +204,12 @@ describe("probeTranscodeCapabilities", () => {
     });
     const args = runProbe.mock.calls[1]![1];
     expect(args).toContain("vaapi=va:/dev/dri/renderD129");
-    expect(args).toContain("qsv=qsv@va");
+    expect(args[args.indexOf("-filter_hw_device") + 1]).toBe("va");
+    expect(args).not.toContain("qsv=qsv@va");
     expect(args).toContain("h264_qsv");
     expect(args).toContain("-low_power");
     expect(args[args.indexOf("-vf") + 1]).toBe(
-      "setfield=tff,format=nv12,hwupload=extra_hw_frames=64,vpp_qsv=deinterlace=2,scale_qsv=w=640:h=360:format=nv12",
+      "setfield=tff,format=nv12,hwupload=extra_hw_frames=64,deinterlace_vaapi=mode=bob:rate=frame:auto=1,hwmap=derive_device=qsv,format=qsv,scale_qsv=w=640:h=360:format=nv12",
     );
   });
 
@@ -345,7 +346,7 @@ describe("probeTranscodeCapabilities", () => {
     expect(vaapiArgs.slice(0, 4)).toEqual(["-hide_banner", "-nostdin", "-loglevel", "error"]);
     expect(vaapiArgs).toContain("testsrc2=size=1280x720:rate=30");
     expect(vaapiArgs[vaapiArgs.indexOf("-vf") + 1]).toBe(
-      "setfield=tff,format=nv12,hwupload,deinterlace_vaapi=mode=default:rate=frame:auto=1,scale_vaapi=w=640:h=360:format=nv12",
+      "setfield=tff,format=nv12,hwupload,deinterlace_vaapi=mode=bob:rate=frame:auto=1,scale_vaapi=w=640:h=360:format=nv12",
     );
 
     const qsvArgs = buildHardwareProbeArgs({
@@ -353,8 +354,9 @@ describe("probeTranscodeCapabilities", () => {
       devicePath: "/dev/dri/renderD128",
       lowPower: false,
     });
+    expect(qsvArgs[qsvArgs.indexOf("-filter_hw_device") + 1]).toBe("va");
     expect(qsvArgs[qsvArgs.indexOf("-vf") + 1]).toBe(
-      "setfield=tff,format=nv12,hwupload=extra_hw_frames=64,vpp_qsv=deinterlace=2,scale_qsv=w=640:h=360:format=nv12",
+      "setfield=tff,format=nv12,hwupload=extra_hw_frames=64,deinterlace_vaapi=mode=bob:rate=frame:auto=1,hwmap=derive_device=qsv,format=qsv,scale_qsv=w=640:h=360:format=nv12",
     );
 
     const nvencArgs = buildHardwareProbeArgs({ backend: "nvenc" });
@@ -447,6 +449,26 @@ describe("probeTranscodeCapabilities", () => {
       ready: true,
       reason: "encoder_unavailable",
     });
+
+    for (const stderr of [
+      "[Parsed_hwmap_3 @ 0x55] Failed to created derived device context: -19.",
+      "[Parsed_hwmap_3 @ 0x55] Failed to create derived frames context: -38.",
+    ]) {
+      const deriveFailRunner = vi.fn<FfmpegProbeRunner>().mockResolvedValue({ ok: false, stderr });
+      const qsvDeriveFail = await probeTranscodeCapabilities({
+        mode: "qsv",
+        fallbackPolicy: "fail",
+        runProbe: deriveFailRunner,
+      });
+      expect(qsvDeriveFail).toMatchObject({
+        requested: "qsv",
+        active: "qsv",
+        fallbackPolicy: "fail",
+        fallbackActive: false,
+        ready: false,
+        reason: "device_unavailable",
+      });
+    }
   });
 
   it("aborts immediately and stops probing further candidates when AbortSignal fires", async () => {
