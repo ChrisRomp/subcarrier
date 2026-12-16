@@ -155,14 +155,18 @@ The application process listens on `0.0.0.0:8080` inside the container; the host
 
 ## Direct Docker run
 
-Pre-built multi-architecture images (`linux/amd64` and `linux/arm64`) are published to GitHub Container Registry from `main` as `ghcr.io/chrisromp/subcarrier:main` (and immutable `:sha-<commit>` tags):
+Pre-built multi-architecture images (`linux/amd64` and `linux/arm64`) are published to GitHub Container Registry:
+
+- **Latest stable release:** `ghcr.io/chrisromp/subcarrier:latest`
+- **Release tags:** Use an exact tag such as `:v1.0.0` to pin a specific release. The moving aliases `:v1` and `:v1.0` track the newest stable release in their major or minor series. Prereleases publish only their exact tag and do not move `:latest` or major/minor aliases.
+- **Development builds (`main`):** `ghcr.io/chrisromp/subcarrier:main` (plus immutable `:sha-<commit>` tags)
 
 ```sh
 docker run --rm \
   -p 127.0.0.1:8080:8080 \
   -e HDHOMERUN_URL=http://<hdhomerun-host> \
   -e HDHR_TRANSCODE_PROFILE=none \
-  ghcr.io/chrisromp/subcarrier:main
+  ghcr.io/chrisromp/subcarrier:latest
 ```
 
 Or build and run locally from a checkout:
