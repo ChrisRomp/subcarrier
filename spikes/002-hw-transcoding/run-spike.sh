@@ -32,7 +32,9 @@ cleanup_containers() {
     fi
   done
 }
-trap cleanup_containers EXIT INT TERM
+trap cleanup_containers EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 register_container() {
   STARTED_CONTAINERS+=("$1")
@@ -134,58 +136,70 @@ run_probe_mode "vaapi-no-gpu-cpu" "vaapi" "cpu" "no" 18085
 if [[ -n "${HDHOMERUN_URL}" && ( -n "${CHANNEL_720P:-}" || -n "${CHANNEL_1080I:-}" ) ]]; then
   echo ""
   echo "==> Step 3: Live OTA channel transcode & resource benchmark (${SAMPLE_SECONDS}s)"
+  bench_channels=()
+  if [[ -n "${CHANNEL_720P:-}" ]]; then
+    bench_channels+=("720p:${CHANNEL_720P}")
+  fi
+  if [[ -n "${CHANNEL_1080I:-}" ]]; then
+    bench_channels+=("1080i:${CHANNEL_1080I}")
+  fi
+
   for mode in cpu vaapi; do
-    cname="subcarrier-hw-bench-${mode}"
-    remove_container "${cname}"
-    register_container "${cname}"
-    bench_args=(
-      run -d --name "${cname}"
-      -p "127.0.0.1:18086:8080"
-      -e "HDHOMERUN_URL=${HDHOMERUN_URL}"
-      -e "TRANSCODE_HW_ACCEL=${mode}"
-      -e "TRANSCODE_HW_DEVICE=${DEVICE}"
-    )
-    if [[ "${mode}" != "cpu" ]]; then
-      bench_args+=(--device "${DEVICE}:${DEVICE}" --group-add "${RENDER_GID}")
-    fi
-    docker "${bench_args[@]}" "${IMAGE}" >/dev/null
-    wait_for_live "${cname}" 18086
+    for entry in "${bench_channels[@]}"; do
+      channel_label="${entry%%:*}"
+      channel="${entry#*:}"
+      run_tag="${mode}/${channel_label} ch=${channel}"
+      cname="subcarrier-hw-bench-${mode}-${channel_label}"
+      remove_container "${cname}"
+      register_container "${cname}"
+      bench_args=(
+        run -d --name "${cname}"
+        -p "127.0.0.1:18086:8080"
+        -e "HDHOMERUN_URL=${HDHOMERUN_URL}"
+        -e "TRANSCODE_HW_ACCEL=${mode}"
+        -e "TRANSCODE_HW_DEVICE=${DEVICE}"
+      )
+      if [[ "${mode}" != "cpu" ]]; then
+        bench_args+=(--device "${DEVICE}:${DEVICE}" --group-add "${RENDER_GID}")
+      fi
+      docker "${bench_args[@]}" "${IMAGE}" >/dev/null
+      wait_for_live "${cname}" 18086
 
-    channel="${CHANNEL_720P:-${CHANNEL_1080I}}"
-    watch_json="$(curl -fsS -X POST "http://127.0.0.1:18086/api/watch" \
-      -H "Content-Type: application/json" \
-      -d "{\"channelId\":\"${channel}\",\"quality\":\"720p\"}")"
-    echo "[${mode}] watch response (token redacted):" | tee -a "${OUT_DIR}/03-benchmark.log"
-    printf '%s\n' "${watch_json}" \
-      | sed -E 's/"token":"[^"]+"/"token":"<REDACTED>"/g' \
-      | tee -a "${OUT_DIR}/03-benchmark.log"
-
-    lease_id="$(printf '%s' "${watch_json}" | sed -nE 's/.*"leaseId":"([^"]+)".*/\1/p')"
-    viewer_token="$(printf '%s' "${watch_json}" | sed -nE 's/.*"token":"([^"]+)".*/\1/p')"
-    if [[ -z "${lease_id}" || -z "${viewer_token}" ]]; then
-      echo "ERROR: Could not parse leaseId/token from /api/watch response" >&2
-      exit 1
-    fi
-
-    echo "[${mode}] active ffmpeg command (URLs redacted):" | tee -a "${OUT_DIR}/03-benchmark.log"
-    docker top "${cname}" -eo pid,args \
-      | grep '[f]fmpeg' \
-      | sed -E 's#[a-zA-Z][a-zA-Z0-9+.-]*://[^[:space:]]+#<REDACTED_URL>#g' \
-      | tee -a "${OUT_DIR}/03-benchmark.log"
-
-    end_time=$(( $(date +%s) + SAMPLE_SECONDS ))
-    while [[ $(date +%s) -lt ${end_time} ]]; do
-      curl -fsS -X POST "http://127.0.0.1:18086/api/watch/${lease_id}/heartbeat" \
-        -H "Authorization: Bearer ${viewer_token}" >/dev/null
-      docker stats --no-stream --format "{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}" "${cname}" \
+      watch_json="$(curl -fsS -X POST "http://127.0.0.1:18086/api/watch" \
+        -H "Content-Type: application/json" \
+        -d "{\"channelId\":\"${channel}\",\"quality\":\"720p\"}")"
+      echo "[${run_tag}] watch response (token redacted):" | tee -a "${OUT_DIR}/03-benchmark.log"
+      printf '%s\n' "${watch_json}" \
+        | sed -E 's/"token":"[^"]+"/"token":"<REDACTED>"/g' \
         | tee -a "${OUT_DIR}/03-benchmark.log"
-      sleep 5
+
+      lease_id="$(printf '%s' "${watch_json}" | sed -nE 's/.*"leaseId":"([^"]+)".*/\1/p')"
+      viewer_token="$(printf '%s' "${watch_json}" | sed -nE 's/.*"token":"([^"]+)".*/\1/p')"
+      if [[ -z "${lease_id}" || -z "${viewer_token}" ]]; then
+        echo "ERROR: Could not parse leaseId/token from /api/watch response for ${run_tag}" >&2
+        exit 1
+      fi
+
+      echo "[${run_tag}] active ffmpeg command (URLs redacted):" | tee -a "${OUT_DIR}/03-benchmark.log"
+      docker top "${cname}" -eo pid,args \
+        | grep '[f]fmpeg' \
+        | sed -E 's#[a-zA-Z][a-zA-Z0-9+.-]*://[^[:space:]]+#<REDACTED_URL>#g' \
+        | tee -a "${OUT_DIR}/03-benchmark.log"
+
+      end_time=$(( $(date +%s) + SAMPLE_SECONDS ))
+      while [[ $(date +%s) -lt ${end_time} ]]; do
+        curl -fsS -X POST "http://127.0.0.1:18086/api/watch/${lease_id}/heartbeat" \
+          -H "Authorization: Bearer ${viewer_token}" >/dev/null
+        stats_line="$(docker stats --no-stream --format "{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}" "${cname}")"
+        printf '[%s]\t%s\n' "${run_tag}" "${stats_line}" | tee -a "${OUT_DIR}/03-benchmark.log"
+        sleep 5
+      done
+
+      curl -fsS -X POST "http://127.0.0.1:18086/api/watch/${lease_id}/leave" \
+        -H "Authorization: Bearer ${viewer_token}" >/dev/null || true
+
+      remove_container "${cname}"
     done
-
-    curl -fsS -X POST "http://127.0.0.1:18086/api/watch/${lease_id}/leave" \
-      -H "Authorization: Bearer ${viewer_token}" >/dev/null || true
-
-    remove_container "${cname}"
   done
 else
   echo ""

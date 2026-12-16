@@ -29,6 +29,7 @@ import {
   type FfmpegHlsManagerOptions,
   type FsHelpers,
   type HlsVariant,
+  type ResolvedTranscodeBackend,
   type ResolvedTranscodeProfile,
   type RetuneStreamRequest,
   type SpawnFn,
@@ -83,6 +84,8 @@ interface ActiveGeneration {
   tunerId: string;
   channel: string;
   transcodeProfile: TranscodeProfile | null;
+  hwBackend: ResolvedTranscodeBackend;
+  fallbackActive: boolean;
   variants: readonly HlsVariant[];
   state: StreamState;
   generationDir: string;
@@ -207,7 +210,34 @@ export class FfmpegHlsManager {
   }
 
   getTranscodeProfile(): ResolvedTranscodeProfile | null {
-    return this.resolvedTranscodeProfile;
+    const base = this.resolvedTranscodeProfile;
+    if (base === null) {
+      return null;
+    }
+    if (base.active === "cpu" || this.activeLeases.size === 0) {
+      return base;
+    }
+    const activeGenerations = [...this.activeLeases.values()];
+    const anyFallback = activeGenerations.some((record) => record.fallbackActive);
+    if (!anyFallback) {
+      return base;
+    }
+    const allCpu = activeGenerations.every((record) => record.hwBackend === "cpu");
+    if (allCpu) {
+      return {
+        requested: base.requested,
+        active: "cpu",
+        fallbackPolicy: base.fallbackPolicy,
+        fallbackActive: true,
+        ready: base.ready,
+        ...(base.devicePath !== undefined ? { devicePath: base.devicePath } : {}),
+        ...(base.reason !== undefined ? { reason: base.reason } : {}),
+      };
+    }
+    return {
+      ...base,
+      fallbackActive: true,
+    };
   }
 
   async ensureTranscodeProfile(): Promise<ResolvedTranscodeProfile> {
@@ -692,6 +722,8 @@ export class FfmpegHlsManager {
       tunerId: request.tunerId,
       channel: request.channel,
       transcodeProfile,
+      hwBackend: resolvedTranscodeProfile.active,
+      fallbackActive: resolvedTranscodeProfile.fallbackActive,
       variants,
       state: "starting",
       generationDir,

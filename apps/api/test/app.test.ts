@@ -175,6 +175,49 @@ describe("hardware transcode readiness and watch error mapping", () => {
     expect(JSON.stringify(body)).not.toContain("/dev/dri");
   });
 
+  it("reports runtime CPU fallback in GET /api/health/ready after startup probed hardware", async () => {
+    const startupProfile: ResolvedTranscodeProfile = {
+      requested: "auto",
+      active: "vaapi",
+      fallbackPolicy: "cpu",
+      fallbackActive: false,
+      ready: true,
+      devicePath: "/dev/dri/renderD128",
+      vaapi: { lowPower: false, rateControl: "vbr" },
+    };
+    const runtime = createRuntimeWithTranscode(startupProfile);
+    app = buildApp({ runtime });
+
+    // Before fallback, readiness reports the probed VA-API backend.
+    const initialRes = await app.inject({ method: "GET", url: "/api/health/ready" });
+    expect(initialRes.statusCode).toBe(200);
+    expect(initialRes.json().transcode).toEqual({
+      requested: "auto",
+      active: "vaapi",
+      fallbackActive: false,
+    });
+
+    // Simulate an active stream having fallen back to CPU on runtime.getTranscodeProfile().
+    vi.spyOn(runtime, "getTranscodeProfile").mockReturnValue({
+      requested: "auto",
+      active: "cpu",
+      fallbackPolicy: "cpu",
+      fallbackActive: true,
+      ready: true,
+      devicePath: "/dev/dri/renderD128",
+    });
+
+    const fallbackRes = await app.inject({ method: "GET", url: "/api/health/ready" });
+    expect(fallbackRes.statusCode).toBe(200);
+    const fallbackBody = fallbackRes.json();
+    expect(fallbackBody.transcode).toEqual({
+      requested: "auto",
+      active: "cpu",
+      fallbackActive: true,
+    });
+    expect(JSON.stringify(fallbackBody)).not.toContain("/dev/dri");
+  });
+
   it("maps TranscodeUnavailableError on POST /api/watch to 503 transcode_unavailable and leaves no leaked tuner lease", async () => {
     const runtime = createRuntimeWithTranscode({
       requested: "vaapi",

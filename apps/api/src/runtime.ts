@@ -277,8 +277,9 @@ export function createRuntime(
     streamManager,
     heartbeatIntervalMs: config.streamHeartbeatIntervalMs,
     defaultChannelFilter: config.defaultChannelFilter,
-    init(): Promise<ResolvedTranscodeProfile> {
-      return streamManager.ensureTranscodeProfile();
+    async init(): Promise<ResolvedTranscodeProfile> {
+      await streamManager.ensureTranscodeProfile();
+      return streamManager.getTranscodeProfile()!;
     },
     getTranscodeProfile(): ResolvedTranscodeProfile | null {
       return streamManager.getTranscodeProfile();

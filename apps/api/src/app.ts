@@ -610,9 +610,8 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
       });
     }
     try {
-      const transcodeProfile = runtime.init
-        ? await runtime.init()
-        : (runtime.getTranscodeProfile?.() ?? null);
+      const initializedProfile = runtime.init ? await runtime.init() : null;
+      const transcodeProfile = runtime.getTranscodeProfile?.() ?? initializedProfile;
       if (transcodeProfile && !transcodeProfile.ready) {
         return reply.code(503).send({
           status: "not_ready",

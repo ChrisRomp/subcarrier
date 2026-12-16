@@ -3019,6 +3019,184 @@ describe("FfmpegHlsManager", () => {
     expect(status.state).toBe("running");
     expect(status.generationDir).toBe(retryCall.generationDir);
 
+    // Effective profile reports active CPU fallback while the fallback stream is running,
+    // while startup capability remains cached for subsequent launches.
+    expect(manager.getTranscodeProfile()).toMatchObject({
+      requested: "auto",
+      active: "cpu",
+      fallbackActive: true,
+      ready: true,
+    });
+    expect(await manager.ensureTranscodeProfile()).toEqual(vaapiFallbackProfile);
+
+    await manager.stop("lease-hw-fallback");
+    expect(manager.getTranscodeProfile()).toEqual(vaapiFallbackProfile);
+
+    await manager.shutdown();
+  });
+
+  it("retries with CPU fallback on retune when hardware replacement exits before readiness, preserving retired cleanup and tuner reservation", async () => {
+    const vaapiFallbackProfile: ResolvedTranscodeProfile = {
+      requested: "auto",
+      active: "vaapi",
+      fallbackPolicy: "cpu",
+      fallbackActive: false,
+      ready: true,
+      devicePath: "/dev/dri/renderD128",
+      vaapi: { lowPower: false, rateControl: "vbr" },
+    };
+    const { clock, fs, spawnCalls, logs, manager } = createHarness({
+      transcodeProfile: vaapiFallbackProfile,
+    });
+
+    // Initial HW generation becomes ready on tuner0.
+    const startPromise = manager.start({
+      leaseId: "lease-retune-hw-fallback",
+      tunerId: "tuner0",
+      channel: "2.1",
+      variants: ["720p"],
+    });
+    await flushMicrotasks();
+    expect(spawnCalls).toHaveLength(1);
+    const gen1 = spawnCalls[0]!;
+    expect(gen1.args).toContain("h264_vaapi");
+    fs.writeFixtureFiles(gen1.generationDir);
+    await clock.advanceBy(100);
+    const status1 = await startPromise;
+    expect(manager.getTranscodeProfile()).toEqual(vaapiFallbackProfile);
+
+    // Retune on tuner0: gen1 stops, HW replacement gen2 fails pre-readiness, CPU retry gen3 succeeds.
+    const retunePromise = manager.retune({
+      leaseId: "lease-retune-hw-fallback",
+      tunerId: "tuner0",
+      channel: "5.1",
+      variants: ["720p"],
+      expectedGenerationId: status1.generationId,
+    });
+    await flushMicrotasks();
+
+    expect(gen1.child.signalsReceived).toContain("SIGTERM");
+    expect(spawnCalls).toHaveLength(2);
+    const gen2 = spawnCalls[1]!;
+    expect(gen2.args).toContain("h264_vaapi");
+    expect(gen2.generationDir).not.toBe(gen1.generationDir);
+
+    // Fail the HW replacement before readiness -> triggers single CPU fallback retry (gen3).
+    gen2.child.stderr.write("VA-API retune decode error on http://192.168.77.42:5004/tuner0/v5.1\n");
+    gen2.child.emitExit(1, null);
+    await flushMicrotasks();
+
+    expect(fs.removed).toContain(gen2.generationDir);
+    expect(fs.removed).not.toContain(gen1.generationDir);
+    expect(spawnCalls).toHaveLength(3);
+    const gen3 = spawnCalls[2]!;
+    expect(gen3.args).toContain("libx264");
+    expect(gen3.args).not.toContain("h264_vaapi");
+    expect(gen3.generationDir).not.toBe(gen1.generationDir);
+    expect(gen3.generationDir).not.toBe(gen2.generationDir);
+
+    // Bring CPU retry gen3 to readiness.
+    fs.writeFixtureFiles(gen3.generationDir);
+    await clock.advanceBy(100);
+    const status3 = await retunePromise;
+
+    expect(status3.state).toBe("running");
+    expect(status3.channel).toBe("5.1");
+    expect(status3.tunerId).toBe("tuner0");
+    expect(status3.generationId).not.toBe(status1.generationId);
+    expect(status3.generationDir).toBe(gen3.generationDir);
+    expect(manager.status("lease-retune-hw-fallback")).toEqual(status3);
+    expect(manager.getOccupiedTuners()).toEqual(["tuner0"]);
+
+    // Effective profile reports CPU fallback while gen3 is active.
+    expect(manager.getTranscodeProfile()).toMatchObject({
+      requested: "auto",
+      active: "cpu",
+      fallbackActive: true,
+      ready: true,
+    });
+    const warnLog = logs.find(
+      (entry) => entry.level === "warn" && entry.message.includes("cpu fallback"),
+    );
+    expect(warnLog).toBeDefined();
+    expect(JSON.stringify(warnLog)).not.toContain("192.168.77.42");
+
+    // Retired gen1 remains accessible during cleanupGraceMs (10_000ms), then is cleaned up.
+    expect(manager.status("lease-retune-hw-fallback", status1.generationId)).toMatchObject({
+      generationId: status1.generationId,
+      state: "stopped",
+    });
+    await clock.advanceBy(10_000);
+    expect(fs.removed).toContain(gen1.generationDir);
+    expect(manager.status("lease-retune-hw-fallback", status1.generationId)).toBeNull();
+    expect(manager.status("lease-retune-hw-fallback")).toEqual(status3);
+
+    // Stopping the fallback stream releases tuner0 and restores the startup hardware profile.
+    await manager.stop("lease-retune-hw-fallback");
+    expect(manager.getOccupiedTuners()).toEqual([]);
+    expect(manager.getTranscodeProfile()).toEqual(vaapiFallbackProfile);
+
+    await manager.shutdown();
+  });
+
+  it("reports fallbackActive=true during mixed HW + CPU-fallback streams and active=cpu once only fallback remains", async () => {
+    const vaapiFallbackProfile: ResolvedTranscodeProfile = {
+      requested: "auto",
+      active: "vaapi",
+      fallbackPolicy: "cpu",
+      fallbackActive: false,
+      ready: true,
+      devicePath: "/dev/dri/renderD128",
+      vaapi: { lowPower: false, rateControl: "vbr" },
+    };
+    const { clock, fs, spawnCalls, manager } = createHarness({
+      transcodeProfile: vaapiFallbackProfile,
+    });
+
+    // Stream A runs on VA-API.
+    const startA = manager.start({
+      leaseId: "lease-hw-ok",
+      tunerId: "tuner0",
+      channel: "2.1",
+      variants: ["720p"],
+    });
+    await flushMicrotasks();
+    fs.writeFixtureFiles(spawnCalls[0]!.generationDir);
+    await clock.advanceBy(100);
+    await startA;
+    expect(manager.getTranscodeProfile()).toEqual(vaapiFallbackProfile);
+
+    // Stream B fails VA-API and falls back to CPU.
+    const startB = manager.start({
+      leaseId: "lease-cpu-fb",
+      tunerId: "tuner1",
+      channel: "5.1",
+      variants: ["720p"],
+    });
+    await flushMicrotasks();
+    spawnCalls[1]!.child.emitExit(1, null);
+    await flushMicrotasks();
+    fs.writeFixtureFiles(spawnCalls[2]!.generationDir);
+    await clock.advanceBy(100);
+    await startB;
+
+    // Mixed state: HW is still active on tuner0, but fallbackActive is true.
+    expect(manager.getTranscodeProfile()).toMatchObject({
+      requested: "auto",
+      active: "vaapi",
+      fallbackActive: true,
+      ready: true,
+    });
+
+    // Once the HW stream stops, only the CPU fallback stream remains active.
+    await manager.stop("lease-hw-ok");
+    expect(manager.getTranscodeProfile()).toMatchObject({
+      requested: "auto",
+      active: "cpu",
+      fallbackActive: true,
+      ready: true,
+    });
+
     await manager.shutdown();
   });
 
