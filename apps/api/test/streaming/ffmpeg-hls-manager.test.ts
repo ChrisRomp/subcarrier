@@ -3005,11 +3005,12 @@ describe("FfmpegHlsManager", () => {
     expect(retryCall.args).not.toContain("h264_vaapi");
     expect(retryCall.generationDir).not.toBe(firstCall.generationDir);
 
-    // Warning logged with sensitive stream URL redacted.
+    // Warning logged with redacted stderr diagnostics and without sensitive stream URLs.
     const warnLog = logs.find(
       (entry) => entry.level === "warn" && entry.message.includes("cpu fallback"),
     );
     expect(warnLog).toBeDefined();
+    expect(warnLog?.meta?.stderrTail).toContain("VA-API encode failed");
     expect(JSON.stringify(warnLog)).not.toContain("192.168.77.42");
 
     // CPU retry becomes ready -> start resolves cleanly.

@@ -21,6 +21,12 @@ describe("formatApiError", () => {
     expect(formatApiError(502, "stream_error")).toMatch(/unable to start the video stream/i);
   });
 
+  it("maps 503 transcode_unavailable to a hardware-transcoding message instead of HDHomeRun wording", () => {
+    const message = formatApiError(503, "transcode_unavailable");
+    expect(message).toMatch(/hardware video transcoding is currently unavailable/i);
+    expect(message).not.toMatch(/hdhomerun/i);
+  });
+
   it("maps 403 csrf_rejected to a proxy/origin configuration message instead of controller wording", () => {
     const message = formatApiError(403, "csrf_rejected");
     expect(message).toMatch(/proxy|origin/i);

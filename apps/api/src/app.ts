@@ -86,6 +86,9 @@ const LOG_REDACT_PATHS = [
   "*.viewerToken",
   "*.token",
   "*.viewerId",
+  "*.leaseId",
+  "*.generationId",
+  "*.previousGenerationId",
   "*.deviceAuth",
   "*.DeviceAuth",
 ];

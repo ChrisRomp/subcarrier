@@ -362,15 +362,27 @@ describe("startServer", () => {
       const warnSpy = vi.spyOn(targetApp.log, "warn");
       const errorSpy = vi.spyOn(targetApp.log, "error");
 
-      streamLogger.info("stream started", { leaseId: "lease-1" });
+      streamLogger.info("stream retuned", {
+        leaseId: "lease-secret-1",
+        generationId: "gen-secret-2",
+        previousGenerationId: "gen-secret-1",
+        dirPath: "/tmp/hls/gen-secret-1",
+        tunerId: "tuner0",
+        channel: "5.1",
+      });
       streamLogger.warn("hardware transcode failed before readiness; retrying with cpu fallback", {
+        leaseId: "lease-secret-1",
         failedBackend: "vaapi",
+        stderrTail: "VA-API encode failed",
       });
       streamLogger.error("stream stopped unexpectedly");
 
-      expect(infoSpy).toHaveBeenCalledWith({ leaseId: "lease-1" }, "stream started");
+      expect(infoSpy).toHaveBeenCalledWith(
+        { tunerId: "tuner0", channel: "5.1" },
+        "stream retuned",
+      );
       expect(warnSpy).toHaveBeenCalledWith(
-        { failedBackend: "vaapi" },
+        { failedBackend: "vaapi", stderrTail: "VA-API encode failed" },
         "hardware transcode failed before readiness; retrying with cpu fallback",
       );
       expect(errorSpy).toHaveBeenCalledWith("stream stopped unexpectedly");

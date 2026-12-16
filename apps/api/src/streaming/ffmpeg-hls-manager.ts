@@ -633,6 +633,7 @@ export class FfmpegHlsManager {
         channel: request.channel,
         failedBackend: resolvedProfile.active,
         error: err.message,
+        stderrTail: err.stderrTail,
       });
       return this.launchGenerationAttempt(leaseId, request, cpuFallbackProfile);
     }

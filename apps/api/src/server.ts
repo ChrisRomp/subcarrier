@@ -43,6 +43,33 @@ function isAppRuntime(
   );
 }
 
+const STREAM_LOG_SENSITIVE_KEYS = new Set([
+  "leaseId",
+  "generationId",
+  "previousGenerationId",
+  "dirPath",
+  "generationDir",
+  "masterPlaylistPath",
+]);
+
+function sanitizeStreamLogMeta(
+  meta: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!meta) {
+    return undefined;
+  }
+  const filtered: Record<string, unknown> = {};
+  let hasKeys = false;
+  for (const [key, value] of Object.entries(meta)) {
+    if (STREAM_LOG_SENSITIVE_KEYS.has(key)) {
+      continue;
+    }
+    filtered[key] = value;
+    hasKeys = true;
+  }
+  return hasKeys ? filtered : undefined;
+}
+
 export function createFastifyStreamLogger(
   getApp: () => FastifyInstance | undefined,
 ): StreamLogger {
@@ -52,8 +79,9 @@ export function createFastifyStreamLogger(
       if (!target) {
         return;
       }
-      if (meta) {
-        target.log.info(meta, message);
+      const safeMeta = sanitizeStreamLogMeta(meta);
+      if (safeMeta) {
+        target.log.info(safeMeta, message);
       } else {
         target.log.info(message);
       }
@@ -63,8 +91,9 @@ export function createFastifyStreamLogger(
       if (!target) {
         return;
       }
-      if (meta) {
-        target.log.warn(meta, message);
+      const safeMeta = sanitizeStreamLogMeta(meta);
+      if (safeMeta) {
+        target.log.warn(safeMeta, message);
       } else {
         target.log.warn(message);
       }
@@ -74,8 +103,9 @@ export function createFastifyStreamLogger(
       if (!target) {
         return;
       }
-      if (meta) {
-        target.log.error(meta, message);
+      const safeMeta = sanitizeStreamLogMeta(meta);
+      if (safeMeta) {
+        target.log.error(safeMeta, message);
       } else {
         target.log.error(message);
       }

@@ -168,9 +168,9 @@ if [[ -n "${HDHOMERUN_URL}" && ( -n "${CHANNEL_720P:-}" || -n "${CHANNEL_1080I:-
       watch_json="$(curl -fsS -X POST "http://127.0.0.1:18086/api/watch" \
         -H "Content-Type: application/json" \
         -d "{\"channelId\":\"${channel}\",\"quality\":\"720p\"}")"
-      echo "[${run_tag}] watch response (token redacted):" | tee -a "${OUT_DIR}/03-benchmark.log"
+      echo "[${run_tag}] watch response (credentials redacted):" | tee -a "${OUT_DIR}/03-benchmark.log"
       printf '%s\n' "${watch_json}" \
-        | sed -E 's/"token":"[^"]+"/"token":"<REDACTED>"/g' \
+        | sed -E 's/"(token|leaseId|generation|hlsUrl)":"[^"]+"/"\1":"<REDACTED>"/g' \
         | tee -a "${OUT_DIR}/03-benchmark.log"
 
       lease_id="$(printf '%s' "${watch_json}" | sed -nE 's/.*"leaseId":"([^"]+)".*/\1/p')"
