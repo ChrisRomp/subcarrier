@@ -21,6 +21,7 @@ DEVICE="${DEVICE:-/dev/dri/renderD128}"
 HDHOMERUN_URL="${HDHOMERUN_URL:-}"
 SAMPLE_SECONDS="${SAMPLE_SECONDS:-30}"
 OUT_DIR="${OUT_DIR:-$(mktemp -d /tmp/subcarrier-hw-spike.XXXXXX)}"
+mkdir -p -- "${OUT_DIR}"
 
 STARTED_CONTAINERS=()
 
