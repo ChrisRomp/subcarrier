@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   buildHardwareProbeArgs,
+  defaultRunFfmpegProbe,
   probeTranscodeCapabilities,
   type FfmpegProbeRunner,
 } from "../../src/streaming/hw-probe.js";
@@ -330,5 +331,60 @@ describe("probeTranscodeCapabilities", () => {
       rateControl: "vbr",
     });
     expect(args.slice(0, 4)).toEqual(["-hide_banner", "-nostdin", "-loglevel", "error"]);
+  });
+});
+
+describe("defaultRunFfmpegProbe", () => {
+  it("returns ok=true with captured stderr on exit code 0", async () => {
+    const result = await defaultRunFfmpegProbe(
+      process.execPath,
+      ["-e", "process.stderr.write('probe ok\\n'); process.exit(0);"],
+      5_000,
+    );
+    expect(result).toEqual({ ok: true, stderr: "probe ok\n" });
+  });
+
+  it("returns ok=false with trimmed stderr on non-zero exit", async () => {
+    const result = await defaultRunFfmpegProbe(
+      process.execPath,
+      ["-e", "process.stderr.write('  driver unsupported\\n'); process.exit(1);"],
+      5_000,
+    );
+    expect(result).toEqual({ ok: false, stderr: "driver unsupported" });
+  });
+
+  it("returns a clean diagnostic when the executable does not exist (ENOENT)", async () => {
+    const result = await defaultRunFfmpegProbe(
+      "/nonexistent/subcarrier-missing-ffmpeg-binary",
+      ["-version"],
+      5_000,
+    );
+    expect(result).toEqual({ ok: false, stderr: "ffmpeg executable not found" });
+  });
+
+  it("kills a hung subprocess with SIGKILL when timeout expires", async () => {
+    const startedAt = Date.now();
+    const result = await defaultRunFfmpegProbe(
+      process.execPath,
+      [
+        "-e",
+        "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);",
+      ],
+      200,
+    );
+    const elapsedMs = Date.now() - startedAt;
+    expect(result.ok).toBe(false);
+    expect(result.stderr.length).toBeGreaterThan(0);
+    expect(elapsedMs).toBeLessThan(3_000);
+  });
+
+  it("returns ok=false safely when stderr exceeds the 64 KiB maxBuffer limit", async () => {
+    const result = await defaultRunFfmpegProbe(
+      process.execPath,
+      ["-e", "process.stderr.write('x'.repeat(128 * 1024));"],
+      5_000,
+    );
+    expect(result.ok).toBe(false);
+    expect(result.stderr.length).toBeGreaterThan(0);
   });
 });

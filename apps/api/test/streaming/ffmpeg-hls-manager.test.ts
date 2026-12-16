@@ -3120,4 +3120,97 @@ describe("FfmpegHlsManager", () => {
 
     await manager.shutdown();
   });
+
+  it("does NOT spawn CPU fallback when hardware readiness times out and the child ignores termination (keeps tuner reserved until exit)", async () => {
+    const vaapiFallbackProfile: ResolvedTranscodeProfile = {
+      requested: "auto",
+      active: "vaapi",
+      fallbackPolicy: "cpu",
+      fallbackActive: false,
+      ready: true,
+      devicePath: "/dev/dri/renderD128",
+      vaapi: { lowPower: false, rateControl: "vbr" },
+    };
+    const { clock, spawnCalls, manager } = createHarness({
+      transcodeProfile: vaapiFallbackProfile,
+    });
+
+    const startPromise = manager.start({
+      leaseId: "lease-hw-lingering",
+      tunerId: "tuner0",
+      channel: "5.1",
+      variants: ["720p"],
+    });
+    const rejection = expect(startPromise).rejects.toThrow(StreamReadinessError);
+    await flushMicrotasks();
+
+    expect(spawnCalls).toHaveLength(1);
+    const firstCall = spawnCalls[0]!;
+    expect(firstCall.args).toContain("h264_vaapi");
+    firstCall.child.ignoreSigterm = true;
+    firstCall.child.ignoreSigkill = true;
+
+    // Trigger readiness timeout (5_000ms), then grace (2_000ms) + hard SIGKILL timeout (5_000ms) so the stop lingers.
+    await clock.advanceBy(5_000);
+    await clock.advanceBy(2_000);
+    await clock.advanceBy(5_000);
+    await rejection;
+
+    // No CPU replacement should have been spawned while the lingering child still holds tuner0.
+    expect(spawnCalls).toHaveLength(1);
+    expect(manager.getOccupiedTuners()).toContain("tuner0");
+
+    // Once the lingering hardware process finally exits, the tuner reservation is released.
+    firstCall.child.emitExit(null, "SIGKILL");
+    await flushMicrotasks();
+    expect(manager.getOccupiedTuners()).not.toContain("tuner0");
+
+    await manager.shutdown();
+  });
+
+  it("does NOT spawn CPU fallback when shutdown starts while rolling back a failed hardware launch", async () => {
+    const vaapiFallbackProfile: ResolvedTranscodeProfile = {
+      requested: "auto",
+      active: "vaapi",
+      fallbackPolicy: "cpu",
+      fallbackActive: false,
+      ready: true,
+      devicePath: "/dev/dri/renderD128",
+      vaapi: { lowPower: false, rateControl: "vbr" },
+    };
+    const { clock, spawnCalls, manager } = createHarness({
+      transcodeProfile: vaapiFallbackProfile,
+    });
+
+    const startPromise = manager.start({
+      leaseId: "lease-hw-shutdown",
+      tunerId: "tuner0",
+      channel: "5.1",
+      variants: ["720p"],
+    });
+    const rejection = expect(startPromise).rejects.toThrow(StreamReadinessError);
+    await flushMicrotasks();
+
+    expect(spawnCalls).toHaveLength(1);
+    const firstCall = spawnCalls[0]!;
+    expect(firstCall.args).toContain("h264_vaapi");
+    firstCall.child.ignoreSigterm = true;
+
+    // Readiness times out (5_000ms); rollback sends SIGTERM and awaits exit before launchGeneration's catch runs.
+    await clock.advanceBy(5_000);
+    expect(firstCall.child.signalsReceived).toContain("SIGTERM");
+
+    // Begin manager shutdown while rollback is still awaiting process exit.
+    const shutdownPromise = manager.shutdown();
+    await flushMicrotasks();
+
+    // Let the hardware child exit so rollback completes under shuttingDown=true.
+    firstCall.child.emitExit(null, "SIGTERM");
+    await rejection;
+    await shutdownPromise;
+
+    // Shutdown guard must prevent spawning a CPU replacement.
+    expect(spawnCalls).toHaveLength(1);
+    expect(manager.getOccupiedTuners()).toEqual([]);
+  });
 });

@@ -23,6 +23,7 @@ import {
   createFfmpegStreamDriver,
   probeTranscodeCapabilities,
   type ResolvedTranscodeProfile,
+  type StreamLogger,
   type StreamStatus,
 } from "./streaming/index.js";
 
@@ -182,6 +183,7 @@ export interface AppRuntime {
 
 export interface CreateRuntimeOptions {
   probeTranscode?: typeof probeTranscodeCapabilities;
+  logger?: StreamLogger;
 }
 
 export function parseTrustProxy(raw: string | undefined): TrustProxyConfig {
@@ -239,6 +241,7 @@ export function createRuntime(
         devicePath: config.transcodeHwDevice,
       }),
     readinessTimeoutMs: config.streamOpenTimeoutMs,
+    ...(options.logger ? { logger: options.logger } : {}),
     onUnexpectedExit: (event) =>
       brokerRef.current?.handleStreamExit(event.leaseId, event.generationId),
     onConfirmedStop: (event) =>
@@ -294,11 +297,12 @@ export function createRuntime(
 
 export function createRuntimeFromEnv(
   env: NodeJS.ProcessEnv = process.env,
+  options: CreateRuntimeOptions = {},
 ): AppRuntime | null {
   const rawUrl = env.HDHOMERUN_URL;
   if (rawUrl === undefined || rawUrl.trim().length === 0) {
     return null;
   }
   const config = loadAppConfig(env);
-  return createRuntime(config);
+  return createRuntime(config, options);
 }

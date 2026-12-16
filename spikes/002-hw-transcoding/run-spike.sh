@@ -22,6 +22,41 @@ HDHOMERUN_URL="${HDHOMERUN_URL:-}"
 SAMPLE_SECONDS="${SAMPLE_SECONDS:-30}"
 OUT_DIR="${OUT_DIR:-$(mktemp -d /tmp/subcarrier-hw-spike.XXXXXX)}"
 
+STARTED_CONTAINERS=()
+
+cleanup_containers() {
+  local cname
+  for cname in "${STARTED_CONTAINERS[@]:-}"; do
+    if [[ -n "${cname}" ]]; then
+      docker rm -f "${cname}" >/dev/null 2>&1 || true
+    fi
+  done
+}
+trap cleanup_containers EXIT INT TERM
+
+register_container() {
+  STARTED_CONTAINERS+=("$1")
+}
+
+remove_container() {
+  local cname="$1"
+  docker rm -f "${cname}" >/dev/null 2>&1 || true
+}
+
+wait_for_live() {
+  local cname="$1"
+  local host_port="$2"
+  local deadline=$((SECONDS + 60))
+  until curl -fsS --max-time 2 "http://127.0.0.1:${host_port}/api/health/live" >/dev/null 2>&1; do
+    if (( SECONDS >= deadline )); then
+      echo "ERROR: Container ${cname} did not become live within 60s." >&2
+      docker logs "${cname}" >&2 || true
+      return 1
+    fi
+    sleep 1
+  done
+}
+
 if [[ -z "${RENDER_GID:-}" && -e "$DEVICE" ]]; then
   RENDER_GID="$(stat -c '%g' "$DEVICE" 2>/dev/null || stat -f '%g' "$DEVICE")"
 fi
@@ -58,7 +93,8 @@ run_probe_mode() {
   local cname="subcarrier-hw-spike-${label}"
   local host_port="$5"
 
-  docker rm -f "${cname}" >/dev/null 2>&1 || true
+  remove_container "${cname}"
+  register_container "${cname}"
 
   local args=(
     run -d --name "${cname}"
@@ -75,7 +111,7 @@ run_probe_mode() {
   fi
 
   docker "${args[@]}" "${IMAGE}" >/dev/null
-  sleep 4
+  wait_for_live "${cname}" "${host_port}"
 
   echo "--- [${label}] startup logs ---" | tee -a "${OUT_DIR}/02-probes.log"
   docker logs "${cname}" 2>&1 | tee -a "${OUT_DIR}/02-probes.log"
@@ -84,7 +120,7 @@ run_probe_mode() {
   echo "--- [${label}] /api/health/ready ---" | tee -a "${OUT_DIR}/02-probes.log"
   curl -sS -w "\nHTTP %{http_code}\n" "http://127.0.0.1:${host_port}/api/health/ready" | tee -a "${OUT_DIR}/02-probes.log"
 
-  docker rm -f "${cname}" >/dev/null 2>&1 || true
+  remove_container "${cname}"
 }
 
 echo ""
@@ -100,7 +136,8 @@ if [[ -n "${HDHOMERUN_URL}" && ( -n "${CHANNEL_720P:-}" || -n "${CHANNEL_1080I:-
   echo "==> Step 3: Live OTA channel transcode & resource benchmark (${SAMPLE_SECONDS}s)"
   for mode in cpu vaapi; do
     cname="subcarrier-hw-bench-${mode}"
-    docker rm -f "${cname}" >/dev/null 2>&1 || true
+    remove_container "${cname}"
+    register_container "${cname}"
     bench_args=(
       run -d --name "${cname}"
       -p "127.0.0.1:18086:8080"
@@ -112,25 +149,43 @@ if [[ -n "${HDHOMERUN_URL}" && ( -n "${CHANNEL_720P:-}" || -n "${CHANNEL_1080I:-
       bench_args+=(--device "${DEVICE}:${DEVICE}" --group-add "${RENDER_GID}")
     fi
     docker "${bench_args[@]}" "${IMAGE}" >/dev/null
-    sleep 4
+    wait_for_live "${cname}" 18086
 
     channel="${CHANNEL_720P:-${CHANNEL_1080I}}"
     watch_json="$(curl -fsS -X POST "http://127.0.0.1:18086/api/watch" \
       -H "Content-Type: application/json" \
       -d "{\"channelId\":\"${channel}\",\"quality\":\"720p\"}")"
     echo "[${mode}] watch response (token redacted):" | tee -a "${OUT_DIR}/03-benchmark.log"
-    printf '%s\n' "${watch_json}" | sed -E 's/"viewerToken":"[^"]+"/"viewerToken":"<REDACTED>"/g' | tee -a "${OUT_DIR}/03-benchmark.log"
+    printf '%s\n' "${watch_json}" \
+      | sed -E 's/"token":"[^"]+"/"token":"<REDACTED>"/g' \
+      | tee -a "${OUT_DIR}/03-benchmark.log"
 
-    echo "[${mode}] active ffmpeg command:" | tee -a "${OUT_DIR}/03-benchmark.log"
-    docker exec "${cname}" sh -c 'ps -eo pid,args | grep "[f]fmpeg"' | tee -a "${OUT_DIR}/03-benchmark.log"
+    lease_id="$(printf '%s' "${watch_json}" | sed -nE 's/.*"leaseId":"([^"]+)".*/\1/p')"
+    viewer_token="$(printf '%s' "${watch_json}" | sed -nE 's/.*"token":"([^"]+)".*/\1/p')"
+    if [[ -z "${lease_id}" || -z "${viewer_token}" ]]; then
+      echo "ERROR: Could not parse leaseId/token from /api/watch response" >&2
+      exit 1
+    fi
+
+    echo "[${mode}] active ffmpeg command (URLs redacted):" | tee -a "${OUT_DIR}/03-benchmark.log"
+    docker top "${cname}" -eo pid,args \
+      | grep '[f]fmpeg' \
+      | sed -E 's#[a-zA-Z][a-zA-Z0-9+.-]*://[^[:space:]]+#<REDACTED_URL>#g' \
+      | tee -a "${OUT_DIR}/03-benchmark.log"
 
     end_time=$(( $(date +%s) + SAMPLE_SECONDS ))
     while [[ $(date +%s) -lt ${end_time} ]]; do
-      docker stats --no-stream --format "{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}" "${cname}" | tee -a "${OUT_DIR}/03-benchmark.log"
+      curl -fsS -X POST "http://127.0.0.1:18086/api/watch/${lease_id}/heartbeat" \
+        -H "Authorization: Bearer ${viewer_token}" >/dev/null
+      docker stats --no-stream --format "{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}" "${cname}" \
+        | tee -a "${OUT_DIR}/03-benchmark.log"
       sleep 5
     done
 
-    docker rm -f "${cname}" >/dev/null 2>&1 || true
+    curl -fsS -X POST "http://127.0.0.1:18086/api/watch/${lease_id}/leave" \
+      -H "Authorization: Bearer ${viewer_token}" >/dev/null || true
+
+    remove_container "${cname}"
   done
 else
   echo ""

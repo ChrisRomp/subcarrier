@@ -317,4 +317,32 @@ describe("createRuntimeFromEnv", () => {
 
     await runtime.close();
   });
+
+  it("forwards custom logger to streamManager", async () => {
+    const logger = {
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+    };
+    const config = loadAppConfig({
+      HDHOMERUN_URL: "http://192.168.50.10",
+    });
+    const runtime = createRuntime(config, { logger });
+
+    const managerLogger = (
+      runtime.streamManager as unknown as {
+        logger?: typeof logger;
+      }
+    ).logger;
+    expect(managerLogger).toBe(logger);
+    managerLogger?.warn("hardware transcode failed before readiness; retrying with cpu fallback", {
+      failedBackend: "vaapi",
+    });
+    expect(logger.warn).toHaveBeenCalledWith(
+      "hardware transcode failed before readiness; retrying with cpu fallback",
+      { failedBackend: "vaapi" },
+    );
+
+    await runtime.close();
+  });
 });

@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "../src/app.js";
 import { loadAppConfig } from "../src/config.js";
 import { createRuntime } from "../src/runtime.js";
-import { startServer } from "../src/server.js";
+import { createFastifyStreamLogger, startServer } from "../src/server.js";
 
 async function getFreePort(): Promise<number> {
   return await new Promise((resolve, reject) => {
@@ -343,6 +343,39 @@ describe("startServer", () => {
       });
     } finally {
       await app.close();
+    }
+  });
+
+  it("forwards StreamLogger calls to Fastify app.log once app is created", async () => {
+    const appRef: { current: ReturnType<typeof buildApp> | undefined } = { current: undefined };
+    const streamLogger = createFastifyStreamLogger(() => appRef.current);
+
+    // Safe no-op before Fastify instance exists
+    streamLogger.info("before-init");
+    streamLogger.warn("before-init-warn", { failedBackend: "vaapi" });
+    streamLogger.error("before-init-err");
+
+    const targetApp = buildApp();
+    appRef.current = targetApp;
+    try {
+      const infoSpy = vi.spyOn(targetApp.log, "info");
+      const warnSpy = vi.spyOn(targetApp.log, "warn");
+      const errorSpy = vi.spyOn(targetApp.log, "error");
+
+      streamLogger.info("stream started", { leaseId: "lease-1" });
+      streamLogger.warn("hardware transcode failed before readiness; retrying with cpu fallback", {
+        failedBackend: "vaapi",
+      });
+      streamLogger.error("stream stopped unexpectedly");
+
+      expect(infoSpy).toHaveBeenCalledWith({ leaseId: "lease-1" }, "stream started");
+      expect(warnSpy).toHaveBeenCalledWith(
+        { failedBackend: "vaapi" },
+        "hardware transcode failed before readiness; retrying with cpu fallback",
+      );
+      expect(errorSpy).toHaveBeenCalledWith("stream stopped unexpectedly");
+    } finally {
+      await targetApp.close();
     }
   });
 });

@@ -10,6 +10,7 @@ import {
   parseTrustProxySecret,
   type AppRuntime,
 } from "./runtime.js";
+import type { StreamLogger } from "./streaming/index.js";
 
 const SHUTDOWN_SIGNALS = ["SIGTERM", "SIGINT"] as const;
 
@@ -40,6 +41,46 @@ function isAppRuntime(
     "hdhrClient" in runtime &&
     "streamManager" in runtime
   );
+}
+
+export function createFastifyStreamLogger(
+  getApp: () => FastifyInstance | undefined,
+): StreamLogger {
+  return {
+    info(message, meta) {
+      const target = getApp();
+      if (!target) {
+        return;
+      }
+      if (meta) {
+        target.log.info(meta, message);
+      } else {
+        target.log.info(message);
+      }
+    },
+    warn(message, meta) {
+      const target = getApp();
+      if (!target) {
+        return;
+      }
+      if (meta) {
+        target.log.warn(meta, message);
+      } else {
+        target.log.warn(message);
+      }
+    },
+    error(message, meta) {
+      const target = getApp();
+      if (!target) {
+        return;
+      }
+      if (meta) {
+        target.log.error(meta, message);
+      } else {
+        target.log.error(message);
+      }
+    },
+  };
 }
 
 function reportError(
@@ -108,7 +149,9 @@ export async function startServer(
         runtime = options.runtime;
         appRuntime = isAppRuntime(options.runtime) ? options.runtime : null;
       } else {
-        const createdRuntime = createRuntimeFromEnv(env);
+        const createdRuntime = createRuntimeFromEnv(env, {
+          logger: createFastifyStreamLogger(() => app),
+        });
         runtime = createdRuntime;
         appRuntime = createdRuntime;
       }
