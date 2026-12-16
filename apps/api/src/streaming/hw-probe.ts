@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { redactSensitiveText } from "./ffmpeg-command.js";
 import {
   DEFAULT_CPU_TRANSCODE_PROFILE,
@@ -15,6 +15,7 @@ import {
 
 export const DEFAULT_HW_PROBE_TIMEOUT_MS = 5_000;
 const MAX_DIAGNOSTIC_CHARS = 512;
+const MAX_PROBE_STDERR_BYTES = 64 * 1024;
 
 export interface FfmpegProbeResult {
   readonly ok: boolean;
@@ -185,34 +186,116 @@ export function defaultRunFfmpegProbe(
     return Promise.resolve({ ok: false, stderr: "FFmpeg probe aborted" });
   }
   return new Promise((resolve) => {
-    execFile(
-      ffmpegPath,
-      [...args],
-      {
-        timeout: timeoutMs,
-        killSignal: "SIGKILL",
-        maxBuffer: 64 * 1024,
-        windowsHide: true,
-        ...(signal ? { signal } : {}),
-      },
-      (error, _stdout, stderr) => {
-        if (!error) {
-          resolve({ ok: true, stderr: String(stderr ?? "") });
-          return;
+    const child = spawn(ffmpegPath, [...args], {
+      stdio: ["ignore", "ignore", "pipe"],
+      windowsHide: true,
+    });
+
+    let settled = false;
+    let aborted = false;
+    let timedOut = false;
+    let overflowed = false;
+    const stderrChunks: Buffer[] = [];
+    let stderrBytes = 0;
+
+    const killChild = () => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Process may already have exited.
+      }
+    };
+
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        killChild();
+      }, timeoutMs);
+    }
+
+    const onAbort = () => {
+      aborted = true;
+      killChild();
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    const finish = (result: FfmpegProbeResult) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+      resolve(result);
+    };
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (overflowed) {
+        return;
+      }
+      const remaining = MAX_PROBE_STDERR_BYTES - stderrBytes;
+      if (chunk.length > remaining) {
+        if (remaining > 0) {
+          stderrChunks.push(chunk.subarray(0, remaining));
+          stderrBytes += remaining;
         }
-        const errCode = (error as NodeJS.ErrnoException).code;
-        if (error.name === "AbortError" || errCode === "ABORT_ERR" || signal?.aborted) {
-          resolve({ ok: false, stderr: "FFmpeg probe aborted" });
-          return;
-        }
-        if (errCode === "ENOENT") {
-          resolve({ ok: false, stderr: "ffmpeg executable not found" });
-          return;
-        }
-        const combined = String(stderr ?? "").trim() || error.message || "FFmpeg probe failed";
-        resolve({ ok: false, stderr: combined });
-      },
-    );
+        overflowed = true;
+        killChild();
+        return;
+      }
+      stderrChunks.push(chunk);
+      stderrBytes += chunk.length;
+    });
+
+    child.once("error", (error: NodeJS.ErrnoException) => {
+      if (aborted || signal?.aborted) {
+        finish({ ok: false, stderr: "FFmpeg probe aborted" });
+        return;
+      }
+      if (error.code === "ENOENT") {
+        finish({ ok: false, stderr: "ffmpeg executable not found" });
+        return;
+      }
+      finish({ ok: false, stderr: error.message || "FFmpeg probe failed" });
+    });
+
+    child.once("close", (code) => {
+      const stderrText = Buffer.concat(stderrChunks).toString("utf8");
+      if (aborted || signal?.aborted) {
+        finish({ ok: false, stderr: "FFmpeg probe aborted" });
+        return;
+      }
+      if (overflowed) {
+        finish({
+          ok: false,
+          stderr: stderrText.trim() || "FFmpeg probe stderr exceeded maxBuffer",
+        });
+        return;
+      }
+      if (timedOut) {
+        finish({
+          ok: false,
+          stderr: stderrText.trim() || "FFmpeg probe timed out",
+        });
+        return;
+      }
+      if (code === 0) {
+        finish({ ok: true, stderr: stderrText });
+        return;
+      }
+      finish({
+        ok: false,
+        stderr: stderrText.trim() || "FFmpeg probe failed",
+      });
+    });
   });
 }
 

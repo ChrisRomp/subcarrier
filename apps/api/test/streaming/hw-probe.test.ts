@@ -1,3 +1,6 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   buildHardwareProbeArgs,
@@ -412,19 +415,51 @@ describe("defaultRunFfmpegProbe", () => {
     expect(result.stderr.length).toBeGreaterThan(0);
   });
 
-  it("kills a running subprocess promptly when AbortSignal is aborted", async () => {
+  it("kills a running subprocess with SIGKILL and waits for exit when AbortSignal is aborted", async () => {
     const controller = new AbortController();
-    const startedAt = Date.now();
-    const probePromise = defaultRunFfmpegProbe(
-      process.execPath,
-      ["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"],
-      10_000,
-      controller.signal,
-    );
-    setTimeout(() => controller.abort(), 50);
-    const result = await probePromise;
-    const elapsedMs = Date.now() - startedAt;
-    expect(result).toEqual({ ok: false, stderr: "FFmpeg probe aborted" });
-    expect(elapsedMs).toBeLessThan(3_000);
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), "subcarrier-probe-abort-"));
+    const pidFile = path.join(tmpDir, "child.pid");
+    let childPid: number | null = null;
+
+    try {
+      const startedAt = Date.now();
+      const probePromise = defaultRunFfmpegProbe(
+        process.execPath,
+        [
+          "-e",
+          "const fs = require('node:fs'); process.on('SIGTERM', () => {}); fs.writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, 1000);",
+          pidFile,
+        ],
+        10_000,
+        controller.signal,
+      );
+
+      await vi.waitFor(() => {
+        expect(existsSync(pidFile)).toBe(true);
+        const parsed = Number(readFileSync(pidFile, "utf8").trim());
+        expect(Number.isInteger(parsed) && parsed > 0).toBe(true);
+        childPid = parsed;
+      });
+
+      controller.abort();
+      const result = await probePromise;
+      const elapsedMs = Date.now() - startedAt;
+
+      expect(result).toEqual({ ok: false, stderr: "FFmpeg probe aborted" });
+      expect(elapsedMs).toBeLessThan(3_000);
+      expect(childPid).not.toBeNull();
+      expect(() => process.kill(childPid!, 0)).toThrow(
+        expect.objectContaining({ code: "ESRCH" }),
+      );
+    } finally {
+      if (childPid !== null) {
+        try {
+          process.kill(childPid, "SIGKILL");
+        } catch {
+          // Expected when process was already killed by abort.
+        }
+      }
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
