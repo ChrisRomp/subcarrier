@@ -337,13 +337,22 @@ input:focus-visible {
   cursor: pointer;
 }
 
-.quality-btn:hover {
+.quality-btn:hover:not(:disabled) {
   color: var(--text);
+}
+
+.quality-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
 }
 
 .quality-btn--active {
   background: var(--accent-strong);
   color: #f8fafc;
+}
+
+.quality-btn--active:disabled {
+  opacity: 0.85;
 }
 
 .live-btn {

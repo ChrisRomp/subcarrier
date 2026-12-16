@@ -1,5 +1,11 @@
 export { TunerBroker } from "./tuner-broker.js";
-export { HDHR_TRANSCODE_PROFILES, isHdhrTranscodeProfile } from "./types.js";
+export {
+  DEFAULT_HLS_VARIANT,
+  HDHR_TRANSCODE_PROFILES,
+  HLS_VARIANTS,
+  isHdhrTranscodeProfile,
+  isHlsVariant,
+} from "./types.js";
 export type {
   BrokerClock,
   BrokerErrorContext,
@@ -10,6 +16,7 @@ export type {
   ChangeQualityResult,
   HdhrTranscodeProfile,
   HeartbeatResult,
+  HlsVariant,
   LeaseMutationOptions,
   LeaseSnapshot,
   LeaveResult,

@@ -8,6 +8,7 @@ import {
   createGenerationId,
   redactSensitiveText,
   resolveGenerationDir,
+  validateHlsVariants,
 } from "../../src/streaming/ffmpeg-command.js";
 import { TRANSCODE_PROFILES } from "../../src/streaming/types.js";
 
@@ -137,10 +138,120 @@ describe("ffmpeg-command", () => {
   });
 
   describe("buildFfmpegHlsArgs", () => {
-    it("produces the exact verified 720p/540p/360p H.264 + stereo AAC 48k HLS ladder arguments", () => {
+    it("defaults to single-variant 720p H.264 + stereo AAC 48k HLS arguments without split", () => {
       const args = buildFfmpegHlsArgs({
         streamUrl: "http://192.168.50.10:5004/tuner0/v2.1?transcode=mobile",
         generationDir: "/tmp/subcarrier/hls/gen-0001",
+      });
+
+      expect(args).toEqual([
+        "-hide_banner",
+        "-loglevel",
+        "warning",
+        "-stats_period",
+        "5",
+        "-fflags",
+        "+genpts+discardcorrupt",
+        "-rw_timeout",
+        "10000000",
+        "-i",
+        "http://192.168.50.10:5004/tuner0/v2.1?transcode=mobile",
+        "-filter_complex",
+        "[0:v]fps=30000/1001,scale=1280:720:flags=bicubic[v720]",
+        "-map",
+        "[v720]",
+        "-map",
+        "0:a:0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-profile:v",
+        "main",
+        "-pix_fmt",
+        "yuv420p",
+        "-g",
+        "60",
+        "-keyint_min",
+        "60",
+        "-sc_threshold",
+        "0",
+        "-x264-params",
+        "keyint=60:min-keyint=60:scenecut=0:open-gop=0",
+        "-b:v:0",
+        "2800k",
+        "-maxrate:v:0",
+        "3000k",
+        "-bufsize:v:0",
+        "5600k",
+        "-c:a",
+        "aac",
+        "-profile:a",
+        "aac_low",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "-b:a:0",
+        "128k",
+        "-f",
+        "hls",
+        "-hls_time",
+        "2",
+        "-hls_list_size",
+        "12",
+        "-hls_delete_threshold",
+        "4",
+        "-hls_flags",
+        "delete_segments+independent_segments+temp_file",
+        "-master_pl_name",
+        "master.m3u8",
+        "-var_stream_map",
+        "v:0,a:0,name:720p",
+        "-hls_segment_filename",
+        "/tmp/subcarrier/hls/gen-0001/%v/seg_%05d.ts",
+        "/tmp/subcarrier/hls/gen-0001/%v/index.m3u8",
+      ]);
+      expect(args.join(" ")).not.toContain("append_list");
+    });
+
+    it("produces single-variant 540p and 360p HLS arguments without split", () => {
+      const args540 = buildFfmpegHlsArgs({
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        generationDir: "/tmp/subcarrier/hls/gen-540",
+        variants: ["540p"],
+      });
+      expect(args540[args540.indexOf("-filter_complex") + 1]).toBe(
+        "[0:v]fps=30000/1001,scale=960:540:flags=bicubic[v540]",
+      );
+      expect(args540[args540.indexOf("-b:v:0") + 1]).toBe("1500k");
+      expect(args540[args540.indexOf("-maxrate:v:0") + 1]).toBe("1650k");
+      expect(args540[args540.indexOf("-bufsize:v:0") + 1]).toBe("3000k");
+      expect(args540[args540.indexOf("-b:a:0") + 1]).toBe("128k");
+      expect(args540[args540.indexOf("-var_stream_map") + 1]).toBe("v:0,a:0,name:540p");
+      expect(args540).not.toContain("-b:v:1");
+
+      const args360 = buildFfmpegHlsArgs({
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+        generationDir: "/tmp/subcarrier/hls/gen-360",
+        variants: ["360p"],
+      });
+      expect(args360[args360.indexOf("-filter_complex") + 1]).toBe(
+        "[0:v]fps=30000/1001,scale=640:360:flags=bicubic[v360]",
+      );
+      expect(args360[args360.indexOf("-b:v:0") + 1]).toBe("800k");
+      expect(args360[args360.indexOf("-maxrate:v:0") + 1]).toBe("880k");
+      expect(args360[args360.indexOf("-bufsize:v:0") + 1]).toBe("1600k");
+      expect(args360[args360.indexOf("-b:a:0") + 1]).toBe("96k");
+      expect(args360[args360.indexOf("-var_stream_map") + 1]).toBe("v:0,a:0,name:360p");
+      expect(args360).not.toContain("-b:v:1");
+    });
+
+    it("produces the exact verified 720p/540p/360p H.264 + stereo AAC 48k HLS ladder arguments when all variants are requested", () => {
+      const args = buildFfmpegHlsArgs({
+        streamUrl: "http://192.168.50.10:5004/tuner0/v2.1?transcode=mobile",
+        generationDir: "/tmp/subcarrier/hls/gen-0001",
+        variants: HLS_VARIANTS,
       });
 
       expect(args).toEqual([
@@ -236,6 +347,19 @@ describe("ffmpeg-command", () => {
         "/tmp/subcarrier/hls/gen-0001/%v/index.m3u8",
       ]);
       expect(args.join(" ")).not.toContain("append_list");
+    });
+
+    it("deduplicates variants and rejects empty or invalid variant lists", () => {
+      expect(validateHlsVariants(["540p", "540p", "360p"])).toEqual(["540p", "360p"]);
+      expect(() => validateHlsVariants([])).toThrow(/at least one/i);
+      expect(() => validateHlsVariants(["1080p" as never])).toThrow(/Invalid HLS variant/i);
+      expect(() =>
+        buildFfmpegHlsArgs({
+          streamUrl: "http://192.168.50.10:5004/tuner0/v2.1",
+          generationDir: "/tmp/subcarrier/hls/gen-0001",
+          variants: [],
+        }),
+      ).toThrow(/at least one/i);
     });
 
     it("places -rw_timeout network read timeout before -i", () => {

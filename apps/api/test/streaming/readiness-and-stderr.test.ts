@@ -1264,8 +1264,15 @@ describe("checkGenerationReady", () => {
     expect(await checkGenerationReady(genDir, fs)).toBe(false);
   });
 
-  it("returns false when a variant playlist or its first segment file is missing", async () => {
-    const fsMissingSegment = createMemoryFs({
+  it("returns false when a requested variant playlist or its first segment file is missing", async () => {
+    const fsMissingDefaultSegment = createMemoryFs({
+      [`${genDir}/master.m3u8`]: VALID_MASTER,
+      [`${genDir}/720p/index.m3u8`]: VALID_VARIANT,
+      // missing 720p/seg_00000.ts
+    });
+    expect(await checkGenerationReady(genDir, fsMissingDefaultSegment)).toBe(false);
+
+    const fsMissing360Segment = createMemoryFs({
       [`${genDir}/master.m3u8`]: VALID_MASTER,
       [`${genDir}/720p/index.m3u8`]: VALID_VARIANT,
       [`${genDir}/720p/seg_00000.ts`]: "ts-bytes",
@@ -1275,10 +1282,25 @@ describe("checkGenerationReady", () => {
       // missing 360p/seg_00000.ts
     });
 
-    expect(await checkGenerationReady(genDir, fsMissingSegment)).toBe(false);
+    expect(
+      await checkGenerationReady(genDir, fsMissing360Segment, ["720p", "540p", "360p"]),
+    ).toBe(false);
+    expect(await checkGenerationReady(genDir, fsMissing360Segment, ["720p"])).toBe(true);
   });
 
-  it("returns true only when master, all 3 variant playlists, and each first segment exist and are non-empty", async () => {
+  it("checks only the requested single variant and returns false for empty variants", async () => {
+    const fsOnly540 = createMemoryFs({
+      [`${genDir}/master.m3u8`]: VALID_MASTER,
+      [`${genDir}/540p/index.m3u8`]: VALID_VARIANT,
+      [`${genDir}/540p/seg_00000.ts`]: "ts-bytes",
+    });
+
+    expect(await checkGenerationReady(genDir, fsOnly540, ["540p"])).toBe(true);
+    expect(await checkGenerationReady(genDir, fsOnly540, ["720p"])).toBe(false);
+    expect(await checkGenerationReady(genDir, fsOnly540, [])).toBe(false);
+  });
+
+  it("returns true when master, requested variant playlists, and each first segment exist and are non-empty", async () => {
     const fsComplete = createMemoryFs({
       [`${genDir}/master.m3u8`]: VALID_MASTER,
       [`${genDir}/720p/index.m3u8`]: VALID_VARIANT,
@@ -1290,5 +1312,6 @@ describe("checkGenerationReady", () => {
     });
 
     expect(await checkGenerationReady(genDir, fsComplete)).toBe(true);
+    expect(await checkGenerationReady(genDir, fsComplete, ["720p", "540p", "360p"])).toBe(true);
   });
 });

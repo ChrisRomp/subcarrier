@@ -159,11 +159,11 @@ function createFakeRuntime(overrides?: {
         generationId: generation,
         tunerId: req.tunerId,
         channel: req.channelId,
-        transcodeProfile: req.quality ?? null,
+        transcodeProfile: null,
         state: "running",
         generationDir: `/tmp/fake-hls/${generation}`,
         masterPlaylistPath: `/tmp/fake-hls/${generation}/master.m3u8`,
-        variants: ["720p", "540p", "360p"],
+        variants: [req.quality ?? "720p"],
         pid: 1234,
         startedAtMs: 1_700_000_000_000,
         readyAtMs: 1_700_000_001_000,
@@ -178,11 +178,11 @@ function createFakeRuntime(overrides?: {
         generationId: generation,
         tunerId: req.tunerId,
         channel: req.channelId,
-        transcodeProfile: req.quality ?? null,
+        transcodeProfile: null,
         state: "running",
         generationDir: `/tmp/fake-hls/${generation}`,
         masterPlaylistPath: `/tmp/fake-hls/${generation}/master.m3u8`,
-        variants: ["720p", "540p", "360p"],
+        variants: [req.quality ?? "720p"],
         pid: 1235,
         startedAtMs: 1_700_000_002_000,
         readyAtMs: 1_700_000_003_000,
@@ -484,7 +484,7 @@ describe("GET /api/channels and GET /api/tuners", () => {
         channelId: "2.1",
         channelName: "WGBH-HD",
         viewerCount: 2,
-        quality: null,
+        quality: "720p",
         signalStrengthPercent: 95,
         signalQualityPercent: 100,
         symbolQualityPercent: 100,
@@ -790,6 +790,7 @@ describe("Watch session lifecycle routes (watch, heartbeat, leave)", () => {
       leaseId: session.leaseId,
       tunerId: "tuner0",
       channelId: "2.1",
+      quality: "720p",
       generation: session.generation,
       role: "controller",
       hlsUrl: `/hls/${session.leaseId}/${session.generation}/master.m3u8`,
@@ -914,6 +915,111 @@ describe("Controller-only watch mutations (channel and quality)", () => {
     expect(body).not.toHaveProperty("viewerId");
   });
 
+  it("forwards valid quality overrides on POST /api/watch/:leaseId/channel and rejects invalid quality without stopping the stream", async () => {
+    let genCounter = 1;
+    const retuneSpy = vi.fn(async () => ({ generation: `gen-custom-${genCounter++}` }));
+    const stopSpy = vi.fn(async () => {});
+    const { runtime } = createFakeRuntime({
+      driver: {
+        start: vi.fn(async () => ({ generation: `gen-custom-${genCounter++}` })),
+        retune: retuneSpy,
+        stop: stopSpy,
+      },
+    });
+    app = createApp({ runtime });
+
+    const ctrl = (
+      await app.inject({
+        method: "POST",
+        url: "/api/watch",
+        headers: { "content-type": "application/json" },
+        payload: { channelId: "2.1", quality: "720p" },
+      })
+    ).json();
+
+    // Invalid quality override is rejected with 400 and does not stop or retune the active stream
+    const invalidAttempt = await app.inject({
+      method: "POST",
+      url: `/api/watch/${ctrl.leaseId}/channel`,
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${ctrl.token}`,
+      },
+      payload: { channelId: "4.1", quality: "mobile" },
+    });
+    expect(invalidAttempt.statusCode).toBe(400);
+    expect(retuneSpy).not.toHaveBeenCalled();
+    expect(stopSpy).not.toHaveBeenCalled();
+
+    const hbAfterInvalid = await app.inject({
+      method: "POST",
+      url: `/api/watch/${ctrl.leaseId}/heartbeat`,
+      headers: { authorization: `Bearer ${ctrl.token}` },
+    });
+    expect(hbAfterInvalid.statusCode).toBe(200);
+    expect(hbAfterInvalid.json()).toMatchObject({
+      channelId: "2.1",
+      quality: "720p",
+      generation: ctrl.generation,
+    });
+
+    // Valid quality override reaches driver.retune and updates the returned session
+    const validOverride = await app.inject({
+      method: "POST",
+      url: `/api/watch/${ctrl.leaseId}/channel`,
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${ctrl.token}`,
+      },
+      payload: { channelId: "4.1", quality: "360p" },
+    });
+    expect(validOverride.statusCode).toBe(200);
+    const updated = validOverride.json();
+    expect(updated).toMatchObject({
+      leaseId: ctrl.leaseId,
+      channelId: "4.1",
+      quality: "360p",
+    });
+    expect(updated.generation).not.toBe(ctrl.generation);
+    expect(retuneSpy).toHaveBeenCalledTimes(1);
+    expect(retuneSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        leaseId: ctrl.leaseId,
+        channelId: "4.1",
+        quality: "360p",
+      }),
+    );
+
+    // Same-channel controller POST with a different quality retunes to the requested quality
+    const sameChannelOverride = await app.inject({
+      method: "POST",
+      url: `/api/watch/${ctrl.leaseId}/channel`,
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${ctrl.token}`,
+      },
+      payload: { channelId: "4.1", quality: "540p" },
+    });
+    expect(sameChannelOverride.statusCode).toBe(200);
+    const sameChannelBody = sameChannelOverride.json();
+    expect(sameChannelBody).toMatchObject({
+      leaseId: ctrl.leaseId,
+      channelId: "4.1",
+      quality: "540p",
+      role: "controller",
+    });
+    expect(sameChannelBody.generation).not.toBe(updated.generation);
+    expect(retuneSpy).toHaveBeenCalledTimes(2);
+    expect(retuneSpy).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        leaseId: ctrl.leaseId,
+        channelId: "4.1",
+        quality: "540p",
+        previousGeneration: updated.generation,
+      }),
+    );
+  });
+
   it("allows controller to change quality via POST /api/watch/:leaseId/quality and rejects follower with 403", async () => {
     const { runtime } = createFakeRuntime();
     app = createApp({ runtime });
@@ -943,7 +1049,7 @@ describe("Controller-only watch mutations (channel and quality)", () => {
         "content-type": "application/json",
         authorization: `Bearer ${follower.token}`,
       },
-      payload: { quality: "mobile" },
+      payload: { quality: "540p" },
     });
     expect(followerAttempt.statusCode).toBe(403);
 
@@ -954,9 +1060,21 @@ describe("Controller-only watch mutations (channel and quality)", () => {
         "content-type": "application/json",
         authorization: `Bearer ${ctrl.token}`,
       },
-      payload: { quality: "ultra8k" },
+      payload: { quality: "mobile" },
     });
     expect(invalidQuality.statusCode).toBe(400);
+
+    const noopSameQuality = await app.inject({
+      method: "POST",
+      url: `/api/watch/${ctrl.leaseId}/quality`,
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${ctrl.token}`,
+      },
+      payload: { quality: "720p" },
+    });
+    expect(noopSameQuality.statusCode).toBe(200);
+    expect(noopSameQuality.json().generation).toBe(ctrl.generation);
 
     const ok = await app.inject({
       method: "POST",
@@ -965,11 +1083,11 @@ describe("Controller-only watch mutations (channel and quality)", () => {
         "content-type": "application/json",
         authorization: `Bearer ${ctrl.token}`,
       },
-      payload: { quality: "mobile" },
+      payload: { quality: "360p" },
     });
     expect(ok.statusCode).toBe(200);
     const body = ok.json();
-    expect(body.quality).toBe("mobile");
+    expect(body.quality).toBe("360p");
     expect(body.generation).not.toBe(ctrl.generation);
     expect(body.hlsUrl).toBe(`/hls/${ctrl.leaseId}/${body.generation}/master.m3u8`);
   });

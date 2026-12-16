@@ -19,7 +19,7 @@ export class FfmpegStreamDriver implements StreamDriver {
       leaseId: request.leaseId,
       tunerId: request.tunerId,
       channel: request.channelId,
-      ...(request.quality !== undefined ? { transcodeProfile: request.quality } : {}),
+      ...(request.quality !== undefined ? { variants: [request.quality] } : {}),
     });
     return { generation: status.generationId };
   }
@@ -29,7 +29,7 @@ export class FfmpegStreamDriver implements StreamDriver {
       leaseId: request.leaseId,
       tunerId: request.tunerId,
       channel: request.channelId,
-      ...(request.quality !== undefined ? { transcodeProfile: request.quality } : {}),
+      ...(request.quality !== undefined ? { variants: [request.quality] } : {}),
       expectedGenerationId: request.previousGeneration,
     });
     return { generation: status.generationId };

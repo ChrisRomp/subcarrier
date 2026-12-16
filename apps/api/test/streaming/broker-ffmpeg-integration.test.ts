@@ -280,12 +280,12 @@ describe("TunerBroker + FfmpegStreamDriver + FfmpegHlsManager integration", () =
     expect(spawnCalls).toHaveLength(1);
     expect(manager.status("lease-direct")?.generationId).toBe(gen1.generation);
 
-    // Matching previousGeneration retunes cleanly.
+    // Matching previousGeneration retunes cleanly with the requested single HLS variant.
     const retunePromise = driver.retune({
       leaseId: "lease-direct",
       tunerId: "tuner0",
       channelId: "4.1",
-      quality: "mobile",
+      quality: "540p",
       previousGeneration: gen1.generation,
     });
     await flushMicrotasks();
@@ -294,9 +294,9 @@ describe("TunerBroker + FfmpegStreamDriver + FfmpegHlsManager integration", () =
     const gen2 = await retunePromise;
 
     expect(gen2.generation).not.toBe(gen1.generation);
-    expect(spawnCalls[1].streamUrl).toBe(
-      "http://192.168.50.10:5004/tuner0/v4.1?transcode=mobile",
-    );
+    expect(spawnCalls[1].streamUrl).toBe("http://192.168.50.10:5004/tuner0/v4.1");
+    expect(spawnCalls[1].args).toContain("v:0,a:0,name:540p");
+    expect(manager.status("lease-direct")?.variants).toEqual(["540p"]);
 
     // Stale stop is a safe no-op.
     await driver.stop({
@@ -420,22 +420,30 @@ describe("TunerBroker + FfmpegStreamDriver + FfmpegHlsManager integration", () =
     expect(manager.status(tune1.session.leaseId, retuned.session.generation)?.state).toBe("running");
     expect(manager.status(tune1.session.leaseId, tune1.session.generation)?.state).toBe("stopped");
 
-    // Quality change to "mobile" appends ?transcode=mobile; "none" omits it.
-    const q1Promise = broker.changeQuality(tune1.session.viewerToken, "mobile");
+    // Quality change to "540p" and "360p" retunes FFmpeg to encode only the selected HLS variant.
+    const q1Promise = broker.changeQuality(tune1.session.viewerToken, "540p");
     await flushMicrotasks();
     expect(spawnCalls).toHaveLength(3);
-    expect(spawnCalls[2].streamUrl).toBe(
-      "http://192.168.50.10:5004/tuner0/v4.1?transcode=mobile",
-    );
+    expect(spawnCalls[2].streamUrl).toBe("http://192.168.50.10:5004/tuner0/v4.1");
+    expect(spawnCalls[2].args).toContain("v:0,a:0,name:540p");
+    expect(spawnCalls[2].args).not.toContain("-b:v:1");
     fs.writeFixtureFiles(spawnCalls[2].generationDir);
     await clock.advanceBy(100);
     const q1 = await q1Promise;
     expect(q1.ok).toBe(true);
+    expect(manager.status(tune1.session.leaseId)?.variants).toEqual(["540p"]);
 
-    const q2Promise = broker.changeQuality(tune1.session.viewerToken, "none");
+    // Requesting the same quality is a no-op and does not restart FFmpeg.
+    const sameQuality = await broker.changeQuality(tune1.session.viewerToken, "540p");
+    expect(sameQuality.ok).toBe(true);
+    expect(spawnCalls).toHaveLength(3);
+
+    const q2Promise = broker.changeQuality(tune1.session.viewerToken, "360p");
     await flushMicrotasks();
     expect(spawnCalls).toHaveLength(4);
     expect(spawnCalls[3].streamUrl).toBe("http://192.168.50.10:5004/tuner0/v4.1");
+    expect(spawnCalls[3].args).toContain("v:0,a:0,name:360p");
+    expect(spawnCalls[3].args).not.toContain("-b:v:1");
     fs.writeFixtureFiles(spawnCalls[3].generationDir);
     await clock.advanceBy(100);
     const q2 = await q2Promise;
@@ -443,6 +451,7 @@ describe("TunerBroker + FfmpegStreamDriver + FfmpegHlsManager integration", () =
     if (!q2.ok) {
       throw new Error("Expected q2 to succeed");
     }
+    expect(manager.status(tune1.session.leaseId)?.variants).toEqual(["360p"]);
 
     // 4. Both viewers leave -> after idleGraceMs, broker stops FFmpeg generation.
     await broker.leave(tune1.session.viewerToken);

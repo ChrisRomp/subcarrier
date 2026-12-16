@@ -4,6 +4,12 @@ export type QualityOption = (typeof QUALITY_OPTIONS)[number];
 
 export const DEFAULT_QUALITY: QualityOption = "720p";
 
+const QUALITY_OPTION_SET: ReadonlySet<string> = new Set(QUALITY_OPTIONS);
+
+export function isQualityOption(value: unknown): value is QualityOption {
+  return typeof value === "string" && QUALITY_OPTION_SET.has(value);
+}
+
 const QUALITY_HEIGHT: Record<QualityOption, number> = {
   "720p": 720,
   "540p": 540,

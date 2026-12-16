@@ -310,8 +310,9 @@ describe("FfmpegHlsManager", () => {
     await clock.advanceBy(300);
     expect(resolved).toBe(false);
 
-    // Writing all variant playlists + first segments resolves readiness.
-    fs.writeFixtureFiles(call.generationDir);
+    // Writing the requested variant playlist + first segment resolves readiness.
+    fs.files.set(path.join(call.generationDir, "720p", "index.m3u8"), VALID_VARIANT);
+    fs.files.set(path.join(call.generationDir, "720p", "seg_00000.ts"), "ts-bytes");
     await clock.advanceBy(100);
 
     const status = await startPromise;
@@ -324,7 +325,7 @@ describe("FfmpegHlsManager", () => {
       state: "running",
       generationDir: call.generationDir,
       masterPlaylistPath: path.join(call.generationDir, "master.m3u8"),
-      variants: ["720p", "540p", "360p"],
+      variants: ["720p"],
       pid: call.child.pid,
     });
     expect(manager.status("lease-1")).toEqual(status);
@@ -332,6 +333,52 @@ describe("FfmpegHlsManager", () => {
 
     // Logs must never leak the private tuner IP or stream URL.
     expect(JSON.stringify(logs)).not.toContain("192.168.77.42");
+
+    await manager.shutdown();
+  });
+
+  it("spawns ffmpeg for a single requested variant and only checks readiness for that variant", async () => {
+    const { clock, fs, spawnCalls, manager } = createHarness();
+
+    const startPromise = manager.start({
+      leaseId: "lease-540",
+      tunerId: "tuner0",
+      channel: "2.1",
+      variants: ["540p"],
+    });
+
+    await flushMicrotasks();
+    expect(spawnCalls).toHaveLength(1);
+    const call = spawnCalls[0];
+    expect(call.args).toEqual(
+      buildFfmpegHlsArgs({
+        streamUrl: "http://192.168.77.42:5004/tuner0/v2.1",
+        generationDir: call.generationDir,
+        variants: ["540p"],
+      }),
+    );
+
+    fs.files.set(path.join(call.generationDir, "master.m3u8"), VALID_MASTER);
+    fs.files.set(path.join(call.generationDir, "540p", "index.m3u8"), VALID_VARIANT);
+    fs.files.set(path.join(call.generationDir, "540p", "seg_00000.ts"), "ts-bytes");
+    await clock.advanceBy(100);
+
+    const status = await startPromise;
+    expect(status.variants).toEqual(["540p"]);
+    expect(fs.dirs.has(path.join(call.generationDir, "540p"))).toBe(true);
+    expect(fs.dirs.has(path.join(call.generationDir, "720p"))).toBe(false);
+    expect(fs.dirs.has(path.join(call.generationDir, "360p"))).toBe(false);
+
+    // Invalid variants during retune reject without tearing down the active generation.
+    await expect(
+      manager.retune({
+        leaseId: "lease-540",
+        tunerId: "tuner0",
+        channel: "2.1",
+        variants: [],
+      }),
+    ).rejects.toThrow(/at least one/i);
+    expect(manager.status("lease-540")?.generationId).toBe(status.generationId);
 
     await manager.shutdown();
   });

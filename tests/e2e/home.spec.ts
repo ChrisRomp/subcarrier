@@ -362,20 +362,25 @@ test("starts playback on click, handles autoplay block, switches manual quality 
   await installMockPlayer(page, { blockFirstAutoplay: true });
 
   let leaveAuthHeader: string | null = null;
+  let watchBody: Record<string, unknown> | null = null;
+  let qualityAuthHeader: string | null = null;
+  let qualityBody: Record<string, unknown> | null = null;
   await page.route("**/api/channels", (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(MOCK_CHANNELS) }),
   );
   await page.route("**/api/tuners", (route) =>
     route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(MOCK_TUNERS_SHARED) }),
   );
-  await page.route("**/api/watch", (route) =>
-    route.fulfill({
+  await page.route("**/api/watch", (route) => {
+    watchBody = route.request().postDataJSON() as Record<string, unknown>;
+    return route.fulfill({
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({
         leaseId: "lease-1",
         tunerId: "tuner0",
         channelId: "5.1",
+        quality: "720p",
         generation: "gen-1",
         role: "controller",
         hlsUrl: "/hls/lease-1/gen-1/master.m3u8",
@@ -383,8 +388,29 @@ test("starts playback on click, handles autoplay block, switches manual quality 
         heartbeatIntervalMs: 30_000,
         viewerCount: 2,
       }),
-    }),
-  );
+    });
+  });
+  await page.route("**/api/watch/lease-1/quality", (route) => {
+    qualityAuthHeader = route.request().headers()["authorization"] ?? null;
+    qualityBody = route.request().postDataJSON() as Record<string, unknown>;
+    return route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        leaseId: "lease-1",
+        tunerId: "tuner0",
+        channelId: "5.1",
+        quality: "360p",
+        generation: "gen-2",
+        role: "controller",
+        hlsUrl: "/hls/lease-1/gen-2/master.m3u8",
+        heartbeatIntervalMs: 30_000,
+        viewerCount: 2,
+        inGracePeriod: false,
+        streamState: "running",
+      }),
+    });
+  });
   await page.route("**/api/watch/lease-1/leave", (route) => {
     leaveAuthHeader = route.request().headers()["authorization"] ?? null;
     return route.fulfill({
@@ -439,6 +465,9 @@ test("starts playback on click, handles autoplay block, switches manual quality 
   await expect(qualityGroup.getByRole("button", { name: "Auto" })).toHaveCount(0);
 
   await qualityGroup.getByRole("button", { name: "360p" }).click();
+  await expect.poll(() => qualityAuthHeader).toBe("Bearer tok-e2e-1");
+  expect(watchBody).toEqual({ channelId: "5.1", quality: "720p" });
+  expect(qualityBody).toEqual({ quality: "360p" });
   await expect(qualityGroup.getByRole("button", { name: "360p" })).toHaveAttribute(
     "aria-pressed",
     "true",
@@ -460,7 +489,10 @@ test("starts playback on click, handles autoplay block, switches manual quality 
   expect(playerEvents.filter((e) => e.type === "jumpToLive")).toEqual([
     { type: "jumpToLive", args: [] },
   ]);
-  expect(playerEvents).toContainEqual({ type: "setQuality", args: ["360p"] });
+  expect(playerEvents).toContainEqual({
+    type: "load",
+    args: ["/hls/lease-1/gen-2/master.m3u8", "360p"],
+  });
   expect(playerEvents).toContainEqual({ type: "stop", args: [] });
 });
 
@@ -519,6 +551,7 @@ test("keeps follower session intact on 409 busy and adopts heartbeat channel/rol
           leaseId: "lease-1",
           tunerId: "tuner0",
           channelId: "5.1",
+          quality: "540p",
           generation: "gen-1",
           role: "follower",
           hlsUrl: "/hls/lease-1/gen-1/master.m3u8",
@@ -554,6 +587,7 @@ test("keeps follower session intact on 409 busy and adopts heartbeat channel/rol
           leaseId: "lease-1",
           tunerId: "tuner0",
           channelId: "2.1",
+          quality: "720p",
           generation: "gen-2",
           role: "controller",
           hlsUrl: "/hls/lease-1/gen-2/master.m3u8",
@@ -571,6 +605,7 @@ test("keeps follower session intact on 409 busy and adopts heartbeat channel/rol
         leaseId: "lease-1",
         tunerId: "tuner0",
         channelId: "5.1",
+        quality: "540p",
         generation: "gen-1",
         role: "follower",
         hlsUrl: "/hls/lease-1/gen-1/master.m3u8",
@@ -587,9 +622,15 @@ test("keeps follower session intact on 409 busy and adopts heartbeat channel/rol
   // All tuners busy indicator is shown
   await expect(page.getByText(/All 2 tuners busy/i)).toBeVisible();
 
-  // Join 5.1 as follower
+  // Join 5.1 as follower (sees controller's 540p quality, cannot change quality while follower)
   await page.locator('[data-testid="channel-item"]').filter({ hasText: "WMAQ-HD" }).click();
   await expect(page.getByRole("heading", { level: 2, name: /5\.1\s+WMAQ-HD/i })).toBeVisible();
+  const followerQualityGroup = page.getByRole("group", { name: /Video quality/i });
+  await expect(followerQualityGroup.getByRole("button", { name: "540p" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(followerQualityGroup.getByRole("button", { name: "360p" })).toBeDisabled();
 
   // Attempt to switch to 11.1 -> 409 busy error, old session stays intact (no leave called)
   await page.getByRole("button", { name: /^All/i }).click();
@@ -597,9 +638,14 @@ test("keeps follower session intact on 409 busy and adopts heartbeat channel/rol
   await expect(page.getByRole("alert")).toContainText(/All tuners are currently busy/i);
   expect(leaveCalled).toBe(false);
 
-  // Heartbeat promotes follower to controller on channel 2.1 with gen-2
+  // Heartbeat promotes follower to controller on channel 2.1 with gen-2 and 720p
   await expect(page.getByRole("heading", { level: 2, name: /2\.1\s+WBBM-HD/i })).toBeVisible();
   await expect(page.getByText(/Controller/i)).toBeVisible();
+  await expect(followerQualityGroup.getByRole("button", { name: "720p" })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await expect(followerQualityGroup.getByRole("button", { name: "360p" })).toBeEnabled();
 
   const playerEvents = await page.evaluate(
     () => (window as unknown as { __PLAYER_EVENTS__: Array<{ type: string; args: unknown[] }> }).__PLAYER_EVENTS__,

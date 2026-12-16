@@ -11,7 +11,7 @@ import { filterChannels } from "./channels.js";
 import { ChannelList } from "./components/ChannelList.js";
 import { TunerStatusBar } from "./components/TunerStatusBar.js";
 import { VideoPlayer } from "./components/VideoPlayer.js";
-import { DEFAULT_QUALITY, type QualityOption } from "./player/quality.js";
+import { DEFAULT_QUALITY, isQualityOption, type QualityOption } from "./player/quality.js";
 import {
   createWatchSessionController,
   type WatchSessionController,
@@ -55,7 +55,7 @@ export default function App() {
 
   const [sessionState, setSessionState] = useState<WatchSessionState>(INITIAL_SESSION_STATE);
   const [catalogError, setCatalogError] = useState<string | null>(null);
-  const [quality, setQuality] = useState<QualityOption>(DEFAULT_QUALITY);
+  const [preferredQuality, setPreferredQuality] = useState<QualityOption>(DEFAULT_QUALITY);
   const [searchQuery, setSearchQuery] = useState("");
   const [favoritesOnly, setFavoritesOnly] = useState(true);
 
@@ -168,15 +168,39 @@ export default function App() {
     };
   }, [api, refreshTuners]);
 
+  const { session, isTuning, reloadNonce } = sessionState;
+  const errorMessage = sessionState.errorMessage ?? catalogError;
+  const effectiveQuality: QualityOption =
+    session && isQualityOption(session.quality) ? session.quality : preferredQuality;
+
   const handleFavoritesOnlyChange = useCallback((next: boolean) => {
     hasAppliedDefaultFilterRef.current = true;
     setFavoritesOnly(next);
   }, []);
 
-  const handleSelectChannel = useCallback((channel: ChannelItem) => {
-    setCatalogError(null);
-    void controllerRef.current?.selectChannel(channel.channelId);
-  }, []);
+  const handleSelectChannel = useCallback(
+    (channel: ChannelItem) => {
+      setCatalogError(null);
+      const requestedQuality = session?.role === "controller" ? undefined : preferredQuality;
+      void controllerRef.current?.selectChannel(channel.channelId, requestedQuality);
+    },
+    [preferredQuality, session?.role],
+  );
+
+  const handleQualityChange = useCallback(
+    (nextQuality: QualityOption) => {
+      if (!session) {
+        setPreferredQuality(nextQuality);
+        return;
+      }
+      if (session.role !== "controller") {
+        return;
+      }
+      setPreferredQuality(nextQuality);
+      void controllerRef.current?.selectQuality(nextQuality);
+    },
+    [session],
+  );
 
   const handleStop = useCallback(() => {
     void controllerRef.current?.stop();
@@ -195,9 +219,6 @@ export default function App() {
     setCatalogError(null);
     controllerRef.current?.setErrorMessage(null);
   }, []);
-
-  const { session, isTuning, reloadNonce } = sessionState;
-  const errorMessage = sessionState.errorMessage ?? catalogError;
 
   const visibleChannels = useMemo(
     () => filterChannels(channels, { query: searchQuery, favoritesOnly }),
@@ -262,10 +283,10 @@ export default function App() {
         <VideoPlayer
           session={session}
           channel={activeChannel}
-          quality={quality}
+          quality={effectiveQuality}
           isTuning={isTuning}
           reloadNonce={reloadNonce}
-          onQualityChange={setQuality}
+          onQualityChange={handleQualityChange}
           onStop={handleStop}
           onPlaybackError={handlePlaybackError}
         />

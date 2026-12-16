@@ -1,10 +1,10 @@
 import process from "node:process";
 import { describe, expect, it } from "vitest";
 import {
-  HDHR_TRANSCODE_PROFILES,
+  HLS_VARIANTS,
   TunerBroker,
   type BrokerClock,
-  type HdhrTranscodeProfile,
+  type HlsVariant,
   type StreamDriver,
   type StreamGenerationInfo,
   type StreamRetuneRequest,
@@ -126,7 +126,7 @@ describe("TunerBroker", () => {
       clock,
     });
 
-    const result = await broker.tune({ channelId: "5.1", quality: "heavy" });
+    const result = await broker.tune({ channelId: "5.1", quality: "540p" });
 
     expect(result.ok).toBe(true);
     if (!result.ok) {
@@ -135,7 +135,7 @@ describe("TunerBroker", () => {
 
     expect(result.session.tunerId).toBe("tuner0");
     expect(result.session.channelId).toBe("5.1");
-    expect(result.session.quality).toBe("heavy");
+    expect(result.session.quality).toBe("540p");
     expect(result.session.role).toBe("controller");
     expect(result.session.generation).toBe("gen-1");
     expect(result.session.viewerId).toBeTruthy();
@@ -147,7 +147,7 @@ describe("TunerBroker", () => {
       leaseId: result.session.leaseId,
       tunerId: "tuner0",
       channelId: "5.1",
-      quality: "heavy",
+      quality: "540p",
     });
 
     broker.dispose();
@@ -162,8 +162,8 @@ describe("TunerBroker", () => {
       clock,
     });
 
-    const first = await broker.tune({ channelId: "5.1", quality: "heavy" });
-    const second = await broker.tune({ channelId: "5.1", quality: "mobile" });
+    const first = await broker.tune({ channelId: "5.1", quality: "540p" });
+    const second = await broker.tune({ channelId: "5.1", quality: "360p" });
 
     expect(first.ok).toBe(true);
     expect(second.ok).toBe(true);
@@ -174,7 +174,7 @@ describe("TunerBroker", () => {
     expect(second.session.leaseId).toBe(first.session.leaseId);
     expect(second.session.tunerId).toBe("tuner0");
     expect(second.session.channelId).toBe("5.1");
-    expect(second.session.quality).toBe("heavy");
+    expect(second.session.quality).toBe("540p");
     expect(second.session.generation).toBe(first.session.generation);
     expect(second.session.role).toBe("follower");
     expect(second.session.viewerId).not.toBe(first.session.viewerId);
@@ -249,20 +249,29 @@ describe("TunerBroker", () => {
       clock,
     });
 
-    const controller = await broker.tune({ channelId: "5.1", quality: "heavy" });
+    const controller = await broker.tune({ channelId: "5.1", quality: "720p" });
     const follower = await broker.tune({ channelId: "5.1" });
     if (!controller.ok || !follower.ok) {
       throw new Error("expected tunes to succeed");
     }
 
-    const denied = await broker.changeQuality(follower.session.viewerToken, "mobile");
+    const denied = await broker.changeQuality(follower.session.viewerToken, "360p");
     expect(denied).toEqual({ ok: false, reason: "forbidden" });
     expect(driver.retuneCalls).toHaveLength(0);
 
-    const unknown = await broker.changeQuality("opaque-missing-token", "mobile");
+    const unknown = await broker.changeQuality("opaque-missing-token", "360p");
     expect(unknown).toEqual({ ok: false, reason: "not_found" });
 
-    const updated = await broker.changeQuality(controller.session.viewerToken, "internet720");
+    // Selecting the active quality is a no-op and avoids restarting the stream
+    const noop = await broker.changeQuality(controller.session.viewerToken, "720p");
+    expect(noop.ok).toBe(true);
+    if (noop.ok) {
+      expect(noop.session.generation).toBe("gen-1");
+      expect(noop.session.quality).toBe("720p");
+    }
+    expect(driver.retuneCalls).toHaveLength(0);
+
+    const updated = await broker.changeQuality(controller.session.viewerToken, "540p");
     expect(updated.ok).toBe(true);
     if (!updated.ok) {
       throw new Error("expected controller quality change to succeed");
@@ -271,20 +280,20 @@ describe("TunerBroker", () => {
     expect(updated.session.leaseId).toBe(controller.session.leaseId);
     expect(updated.session.tunerId).toBe("tuner0");
     expect(updated.session.channelId).toBe("5.1");
-    expect(updated.session.quality).toBe("internet720");
+    expect(updated.session.quality).toBe("540p");
     expect(updated.session.generation).toBe("gen-2");
     expect(driver.retuneCalls).toEqual([
       {
         leaseId: controller.session.leaseId,
         tunerId: "tuner0",
         channelId: "5.1",
-        quality: "internet720",
+        quality: "540p",
         previousGeneration: "gen-1",
       },
     ]);
 
     const followerView = broker.getSession(follower.session.viewerToken);
-    expect(followerView?.quality).toBe("internet720");
+    expect(followerView?.quality).toBe("540p");
     expect(followerView?.generation).toBe("gen-2");
     expect(followerView?.role).toBe("follower");
 
@@ -300,7 +309,7 @@ describe("TunerBroker", () => {
       clock,
     });
 
-    const controller = await broker.tune({ channelId: "5.1", quality: "heavy" });
+    const controller = await broker.tune({ channelId: "5.1", quality: "540p" });
     const follower = await broker.tune({ channelId: "5.1" });
     if (!controller.ok || !follower.ok) {
       throw new Error("expected tunes to succeed");
@@ -323,7 +332,7 @@ describe("TunerBroker", () => {
         leaseId: controller.session.leaseId,
         tunerId: "tuner0",
         channelId: "9.1",
-        quality: "heavy",
+        quality: "540p",
         previousGeneration: "gen-1",
       },
     ]);
@@ -390,7 +399,7 @@ describe("TunerBroker", () => {
       clock,
     });
 
-    const controller = await broker.tune({ channelId: "5.1", quality: "heavy" });
+    const controller = await broker.tune({ channelId: "5.1", quality: "540p" });
     const follower = await broker.tune({ channelId: "5.1" });
     if (!controller.ok || !follower.ok) {
       throw new Error("expected tunes to succeed");
@@ -806,7 +815,7 @@ describe("TunerBroker", () => {
     driver.onRetune = async () => {
       throw new Error("quality retune failed");
     };
-    expect(await broker.changeQuality(c2.session.viewerToken, "internet720")).toEqual({
+    expect(await broker.changeQuality(c2.session.viewerToken, "540p")).toEqual({
       ok: false,
       reason: "stream_error",
     });
@@ -1238,7 +1247,7 @@ describe("TunerBroker", () => {
     broker.dispose();
   });
 
-  it("restricts quality to documented HDHR transcode profiles and rejects arbitrary strings", async () => {
+  it("restricts quality to supported HLS variants and rejects arbitrary strings", async () => {
     const clock = new FakeClock();
     const driver = new FakeStreamDriver();
     const broker = new TunerBroker({
@@ -1247,29 +1256,31 @@ describe("TunerBroker", () => {
       clock,
     });
 
-    expect(HDHR_TRANSCODE_PROFILES).toEqual([
+    expect(HLS_VARIANTS).toEqual(["720p", "540p", "360p"]);
+
+    const invalidQualities = [
+      "high",
+      "medium",
+      "low",
+      "4k",
+      "",
+      " 720p ",
+      "1080p",
       "heavy",
       "mobile",
-      "internet720",
-      "internet540",
-      "internet480",
-      "internet360",
-      "internet240",
       "none",
-    ]);
-
-    const invalidQualities = ["high", "medium", "low", "4k", "", " heavy ", "internet1080"];
+    ];
     for (const badQuality of invalidQualities) {
       expect(
         await broker.tune({
           channelId: "5.1",
-          quality: badQuality as HdhrTranscodeProfile,
+          quality: badQuality as HlsVariant,
         }),
       ).toEqual({ ok: false, reason: "invalid" });
     }
     expect(driver.startCalls).toHaveLength(0);
 
-    const tuned = await broker.tune({ channelId: "5.1", quality: "none" });
+    const tuned = await broker.tune({ channelId: "5.1", quality: "360p" });
     expect(tuned.ok).toBe(true);
     if (!tuned.ok) {
       throw new Error("expected tune to succeed");
@@ -1279,19 +1290,141 @@ describe("TunerBroker", () => {
       expect(
         await broker.changeQuality(
           tuned.session.viewerToken,
-          badQuality as HdhrTranscodeProfile,
+          badQuality as HlsVariant,
         ),
       ).toEqual({ ok: false, reason: "invalid" });
     }
     expect(driver.retuneCalls).toHaveLength(0);
 
-    for (const profile of HDHR_TRANSCODE_PROFILES) {
-      const updated = await broker.changeQuality(tuned.session.viewerToken, profile);
+    for (const variant of HLS_VARIANTS) {
+      const updated = await broker.changeQuality(tuned.session.viewerToken, variant);
       expect(updated.ok).toBe(true);
       if (updated.ok) {
-        expect(updated.session.quality).toBe(profile);
+        expect(updated.session.quality).toBe(variant);
       }
     }
+
+    broker.dispose();
+  });
+
+  it("applies valid quality overrides in changeChannel and rejects invalid quality without stopping the stream", async () => {
+    const clock = new FakeClock();
+    const driver = new FakeStreamDriver();
+    const broker = new TunerBroker({
+      tunerIds: ["tuner0", "tuner1"],
+      driver,
+      clock,
+    });
+
+    const controller = await broker.tune({ channelId: "5.1", quality: "720p" });
+    const follower = await broker.tune({ channelId: "5.1" });
+    if (!controller.ok || !follower.ok) {
+      throw new Error("expected initial tunes to succeed");
+    }
+
+    // Invalid quality override is rejected without mutating or stopping the active stream
+    const badChange = await broker.changeChannel(controller.session.viewerToken, "7.1", {
+      quality: "mobile" as HlsVariant,
+    });
+    expect(badChange).toEqual({ ok: false, reason: "invalid" });
+    expect(driver.retuneCalls).toHaveLength(0);
+    expect(driver.stopCalls).toHaveLength(0);
+    expect(broker.getSession(controller.session.viewerToken)).toMatchObject({
+      channelId: "5.1",
+      quality: "720p",
+      generation: controller.session.generation,
+    });
+
+    // Controller channel change with valid quality override passes quality to driver and updates lease/session
+    const retuned = await broker.changeChannel(controller.session.viewerToken, "7.1", {
+      quality: "360p",
+    });
+    expect(retuned.ok).toBe(true);
+    if (!retuned.ok) {
+      throw new Error("expected controller changeChannel with quality override to succeed");
+    }
+    expect(retuned.session.channelId).toBe("7.1");
+    expect(retuned.session.quality).toBe("360p");
+    expect(driver.retuneCalls).toHaveLength(1);
+    expect(driver.retuneCalls[0]).toMatchObject({
+      leaseId: controller.session.leaseId,
+      channelId: "7.1",
+      quality: "360p",
+    });
+
+    // Same-channel controller request with a differing quality retunes in place without demoting controller or detaching followers
+    const sameChannelQualityRetune = await broker.changeChannel(
+      controller.session.viewerToken,
+      "7.1",
+      { quality: "540p" },
+    );
+    expect(sameChannelQualityRetune.ok).toBe(true);
+    if (!sameChannelQualityRetune.ok) {
+      throw new Error("expected same-channel controller quality override to retune");
+    }
+    expect(sameChannelQualityRetune.session).toMatchObject({
+      leaseId: controller.session.leaseId,
+      channelId: "7.1",
+      quality: "540p",
+      role: "controller",
+    });
+    expect(sameChannelQualityRetune.session.generation).not.toBe(retuned.session.generation);
+    expect(driver.retuneCalls).toHaveLength(2);
+    expect(driver.retuneCalls[1]).toMatchObject({
+      leaseId: controller.session.leaseId,
+      channelId: "7.1",
+      quality: "540p",
+      previousGeneration: retuned.session.generation,
+    });
+    expect(broker.getSession(follower.session.viewerToken)).toMatchObject({
+      leaseId: controller.session.leaseId,
+      channelId: "7.1",
+      quality: "540p",
+      generation: sameChannelQualityRetune.session.generation,
+      role: "follower",
+    });
+
+    // Same-channel controller request with matching quality is a no-op
+    const sameChannelNoop = await broker.changeChannel(controller.session.viewerToken, "7.1", {
+      quality: "540p",
+    });
+    expect(sameChannelNoop.ok).toBe(true);
+    if (sameChannelNoop.ok) {
+      expect(sameChannelNoop.session.generation).toBe(sameChannelQualityRetune.session.generation);
+    }
+    expect(driver.retuneCalls).toHaveLength(2);
+
+    // Same-channel follower request with differing quality does not retune the shared lease
+    const followerSameChannel = await broker.changeChannel(follower.session.viewerToken, "7.1", {
+      quality: "360p",
+    });
+    expect(followerSameChannel.ok).toBe(true);
+    if (followerSameChannel.ok) {
+      expect(followerSameChannel.session).toMatchObject({
+        leaseId: controller.session.leaseId,
+        channelId: "7.1",
+        quality: "540p",
+        generation: sameChannelQualityRetune.session.generation,
+        role: "follower",
+      });
+    }
+    expect(driver.retuneCalls).toHaveLength(2);
+
+    // Follower switching to an inactive channel with valid quality override starts the new stream with that quality
+    const followerMoved = await broker.changeChannel(follower.session.viewerToken, "9.1", {
+      quality: "540p",
+    });
+    expect(followerMoved.ok).toBe(true);
+    if (!followerMoved.ok) {
+      throw new Error("expected follower changeChannel with quality override to succeed");
+    }
+    expect(followerMoved.session.channelId).toBe("9.1");
+    expect(followerMoved.session.quality).toBe("540p");
+    expect(driver.startCalls).toHaveLength(2);
+    expect(driver.startCalls[1]).toMatchObject({
+      channelId: "9.1",
+      quality: "540p",
+    });
 
     broker.dispose();
   });
@@ -1430,7 +1563,7 @@ describe("TunerBroker", () => {
       await broker.heartbeat(c.session.viewerToken, { expectedLeaseId: other.session.leaseId }),
     ).toEqual({ ok: false, reason: "not_found" });
     expect(
-      await broker.changeQuality(c.session.viewerToken, "mobile", {
+      await broker.changeQuality(c.session.viewerToken, "360p", {
         expectedLeaseId: other.session.leaseId,
       }),
     ).toEqual({ ok: false, reason: "not_found" });
@@ -1475,7 +1608,7 @@ describe("TunerBroker", () => {
       new Promise<void>((resolve) => {
         releaseFirstRetune = resolve;
       });
-    const slowQuality = broker.changeQuality(c.session.viewerToken, "mobile", {
+    const slowQuality = broker.changeQuality(c.session.viewerToken, "360p", {
       expectedLeaseId: c.session.leaseId,
     });
     const switchToOther = broker.changeChannel(c.session.viewerToken, "7.1", {
@@ -1790,7 +1923,7 @@ describe("TunerBroker", () => {
       idleGraceMs: 2_000,
     });
 
-    const c1 = await broker.tune({ channelId: "5.1", quality: "heavy" });
+    const c1 = await broker.tune({ channelId: "5.1", quality: "720p" });
     const f1 = await broker.tune({ channelId: "5.1" });
     if (!c1.ok || !f1.ok) {
       throw new Error("expected tunes to succeed");
@@ -1801,7 +1934,7 @@ describe("TunerBroker", () => {
       new Promise<void>((resolve) => {
         releaseRetune = resolve;
       });
-    const pendingQuality = broker.changeQuality(c1.session.viewerToken, "internet720");
+    const pendingQuality = broker.changeQuality(c1.session.viewerToken, "540p");
     await Promise.resolve();
     await Promise.resolve();
     expect(driver.retuneCalls).toHaveLength(1);
@@ -1825,7 +1958,7 @@ describe("TunerBroker", () => {
     // Live follower is promoted to controller and sees the updated quality + generation
     const f1Session = broker.getSession(f1.session.viewerToken);
     expect(f1Session?.role).toBe("controller");
-    expect(f1Session?.quality).toBe("internet720");
+    expect(f1Session?.quality).toBe("540p");
     expect(f1Session?.generation).toBe("gen-2");
 
     // Sole controller expiring during changeQuality puts lease into grace and stops with the new generation
@@ -1835,7 +1968,7 @@ describe("TunerBroker", () => {
       new Promise<void>((resolve) => {
         releaseRetune2 = resolve;
       });
-    const pendingQuality2 = broker.changeQuality(f1.session.viewerToken, "mobile");
+    const pendingQuality2 = broker.changeQuality(f1.session.viewerToken, "360p");
     await Promise.resolve();
     await Promise.resolve();
     expect(driver.retuneCalls).toHaveLength(2);
@@ -2026,7 +2159,7 @@ describe("TunerBroker", () => {
       },
     });
 
-    const c1 = await broker.tune({ channelId: "5.1", quality: "heavy" });
+    const c1 = await broker.tune({ channelId: "5.1", quality: "540p" });
     const f1 = await broker.tune({ channelId: "5.1" });
     if (!c1.ok || !f1.ok) {
       throw new Error("expected tunes to succeed");
@@ -2065,7 +2198,7 @@ describe("TunerBroker", () => {
         leaseId: c1.session.leaseId,
         tunerId: "tuner0",
         channelId: "5.1",
-        quality: "heavy",
+        quality: "540p",
         generation: "gen-1",
         controllerViewerId: null,
         viewerIds: [],
@@ -2141,7 +2274,7 @@ describe("TunerBroker", () => {
       },
     });
 
-    const c1 = await broker.tune({ channelId: "5.1", quality: "heavy" });
+    const c1 = await broker.tune({ channelId: "5.1", quality: "720p" });
     const f1 = await broker.tune({ channelId: "5.1" });
     if (!c1.ok || !f1.ok) {
       throw new Error("expected tunes to succeed");
@@ -2157,7 +2290,7 @@ describe("TunerBroker", () => {
       }
     };
 
-    expect(await broker.changeQuality(c1.session.viewerToken, "internet720")).toEqual({
+    expect(await broker.changeQuality(c1.session.viewerToken, "540p")).toEqual({
       ok: false,
       reason: "stream_error",
     });
@@ -2180,7 +2313,7 @@ describe("TunerBroker", () => {
         leaseId: c1.session.leaseId,
         tunerId: "tuner0",
         channelId: "5.1",
-        quality: "heavy",
+        quality: "720p",
         generation: "gen-1",
         controllerViewerId: null,
         viewerIds: [],
@@ -2285,6 +2418,7 @@ describe("TunerBroker", () => {
         leaseId: c1.session.leaseId,
         tunerId: "tuner0",
         channelId: "5.1",
+        quality: "720p",
         generation: "gen-1",
         controllerViewerId: null,
         viewerIds: [],

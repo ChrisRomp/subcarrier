@@ -1,8 +1,20 @@
 export type ViewerRole = "controller" | "follower";
 
+export const HLS_VARIANTS = ["720p", "540p", "360p"] as const;
+
+export type HlsVariant = (typeof HLS_VARIANTS)[number];
+
+export const DEFAULT_HLS_VARIANT: HlsVariant = "720p";
+
+const HLS_VARIANT_SET: ReadonlySet<string> = new Set(HLS_VARIANTS);
+
+export function isHlsVariant(value: unknown): value is HlsVariant {
+  return typeof value === "string" && HLS_VARIANT_SET.has(value);
+}
+
 /**
- * Documented HDHomeRun upstream transcode profiles (fallback path;
- * preferred architecture uses client-side 720/540/360 ABR).
+ * Documented HDHomeRun upstream transcode profiles (device-level config via
+ * HDHR_TRANSCODE_PROFILE for HDHomeRun EXTEND tuners).
  */
 export const HDHR_TRANSCODE_PROFILES = [
   "heavy",
@@ -31,14 +43,14 @@ export interface StreamStartRequest {
   readonly leaseId: string;
   readonly tunerId: string;
   readonly channelId: string;
-  readonly quality?: HdhrTranscodeProfile;
+  readonly quality?: HlsVariant;
 }
 
 export interface StreamRetuneRequest {
   readonly leaseId: string;
   readonly tunerId: string;
   readonly channelId: string;
-  readonly quality?: HdhrTranscodeProfile;
+  readonly quality?: HlsVariant;
   readonly previousGeneration: string;
 }
 
@@ -86,7 +98,7 @@ export interface TunerBrokerOptions {
 
 export interface TuneRequest {
   readonly channelId: string;
-  readonly quality?: HdhrTranscodeProfile;
+  readonly quality?: HlsVariant;
 }
 
 export interface LeaseMutationOptions {
@@ -95,13 +107,14 @@ export interface LeaseMutationOptions {
 
 export interface ChangeChannelOptions extends LeaseMutationOptions {
   readonly controllerOnly?: boolean;
+  readonly quality?: HlsVariant;
 }
 
 export interface ViewerSession {
   readonly leaseId: string;
   readonly tunerId: string;
   readonly channelId: string;
-  readonly quality?: HdhrTranscodeProfile;
+  readonly quality: HlsVariant;
   readonly generation: string;
   readonly viewerId: string;
   readonly viewerToken: string;
@@ -135,7 +148,7 @@ export interface LeaseSnapshot {
   readonly leaseId: string;
   readonly tunerId: string;
   readonly channelId: string;
-  readonly quality?: HdhrTranscodeProfile;
+  readonly quality: HlsVariant;
   readonly generation: string;
   readonly controllerViewerId: string | null;
   readonly viewerIds: readonly string[];

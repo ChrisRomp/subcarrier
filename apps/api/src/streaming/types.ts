@@ -1,18 +1,27 @@
 import type { Readable } from "node:stream";
 import {
+  DEFAULT_HLS_VARIANT,
   HDHR_TRANSCODE_PROFILES,
+  HLS_VARIANTS,
   isHdhrTranscodeProfile,
+  isHlsVariant,
   type HdhrTranscodeProfile,
+  type HlsVariant,
 } from "../sessions/types.js";
 
-export { HDHR_TRANSCODE_PROFILES, isHdhrTranscodeProfile, type HdhrTranscodeProfile };
+export {
+  DEFAULT_HLS_VARIANT,
+  HDHR_TRANSCODE_PROFILES,
+  HLS_VARIANTS,
+  isHdhrTranscodeProfile,
+  isHlsVariant,
+  type HdhrTranscodeProfile,
+  type HlsVariant,
+};
 
 export const TRANSCODE_PROFILES = HDHR_TRANSCODE_PROFILES;
 
 export type TranscodeProfile = HdhrTranscodeProfile;
-
-export const HLS_VARIANTS = ["720p", "540p", "360p"] as const;
-export type HlsVariant = (typeof HLS_VARIANTS)[number];
 
 export type StreamState = "starting" | "running" | "stopping" | "stopped" | "failed";
 
@@ -21,6 +30,7 @@ export interface StartStreamRequest {
   tunerId: string;
   channel: string;
   transcodeProfile?: TranscodeProfile | null;
+  variants?: readonly HlsVariant[];
 }
 
 export interface RetuneStreamRequest extends StartStreamRequest {

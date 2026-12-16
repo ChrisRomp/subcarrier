@@ -1,5 +1,6 @@
 import { ApiRequestError, type ApiClient } from "../api/client.js";
 import type { HeartbeatResponse, WatchSession } from "../api/types.js";
+import type { QualityOption } from "../player/quality.js";
 import {
   clearStoredSession,
   loadStoredSession,
@@ -26,7 +27,8 @@ export interface WatchSessionController {
   getState(): WatchSessionState;
   subscribe(listener: () => void): () => void;
   restore(): Promise<void>;
-  selectChannel(channelId: string): Promise<void>;
+  selectChannel(channelId: string, quality?: QualityOption): Promise<void>;
+  selectQuality(quality: QualityOption): Promise<void>;
   retryActiveChannel(): void;
   stop(): Promise<void>;
   setErrorMessage(message: string | null): void;
@@ -359,7 +361,7 @@ export function createWatchSessionController(
       }
     },
 
-    async selectChannel(channelId) {
+    async selectChannel(channelId, quality) {
       if (destroyed) {
         return;
       }
@@ -395,7 +397,7 @@ export function createWatchSessionController(
       });
 
       try {
-        const nextSession = await api.switchChannel(currentSession, channelId);
+        const nextSession = await api.switchChannel(currentSession, channelId, quality);
         if (destroyed || actionSeq !== mySeq) {
           const isNewLease =
             !currentSession ||
@@ -472,6 +474,113 @@ export function createWatchSessionController(
             err instanceof ApiRequestError
               ? err.message
               : "Unable to tune this channel. Please try again.",
+        });
+        if (state.session) {
+          scheduleHeartbeat(mutationGen, POST_RETUNE_HEARTBEAT_DELAY_MS);
+        }
+      }
+    },
+
+    async selectQuality(quality) {
+      if (destroyed) {
+        return;
+      }
+
+      const currentSession = state.session;
+      if (!currentSession || currentSession.role !== "controller") {
+        return;
+      }
+
+      if (currentSession.quality === quality) {
+        if (state.errorMessage !== null) {
+          updateState({
+            errorMessage: null,
+            reloadNonce: state.reloadNonce + 1,
+          });
+        }
+        return;
+      }
+
+      const mySeq = ++actionSeq;
+      mutationGen += 1;
+      const switchGen = mutationGen;
+      deferredInvalidation = null;
+      stopHeartbeat();
+      abortRestore();
+      const remainingMs =
+        lastLeaseRenewalAt !== null
+          ? Math.max(0, lastLeaseRenewalAt + currentSession.heartbeatIntervalMs - Date.now())
+          : 0;
+      scheduleHeartbeat(switchGen, remainingMs);
+
+      updateState({
+        errorMessage: null,
+        isTuning: true,
+      });
+
+      try {
+        const updated = await api.changeControllerQuality(
+          currentSession.leaseId,
+          currentSession.token,
+          quality,
+        );
+        if (destroyed || actionSeq !== mySeq) {
+          return;
+        }
+
+        const nextSession: WatchSession = {
+          ...currentSession,
+          ...updated,
+          token: currentSession.token,
+        };
+        mutationGen += 1;
+        const nextGen = mutationGen;
+        lastLeaseRenewalAt = Date.now();
+        deferredInvalidation = null;
+        coordinator.setActiveToken(nextSession.token);
+        saveStoredSession(storage, nextSession);
+        updateState({
+          session: nextSession,
+          isTuning: false,
+          errorMessage: null,
+        });
+        onTunersChanged?.();
+        scheduleHeartbeat(nextGen, POST_RETUNE_HEARTBEAT_DELAY_MS);
+      } catch (err) {
+        if (destroyed || actionSeq !== mySeq) {
+          return;
+        }
+
+        const pendingInvalidation = consumeDeferredInvalidation();
+
+        const isStaleSessionError =
+          err instanceof ApiRequestError &&
+          (err.status === 401 ||
+            err.status === 404 ||
+            (err.status === 502 && err.code === "stream_error"));
+
+        const hasDeferredInvalidation =
+          pendingInvalidation !== null &&
+          pendingInvalidation.gen === switchGen &&
+          pendingInvalidation.leaseId === currentSession.leaseId &&
+          pendingInvalidation.token === currentSession.token;
+
+        if (isStaleSessionError) {
+          invalidateSession(err.message, { isTuning: false });
+          return;
+        }
+
+        if (hasDeferredInvalidation) {
+          invalidateSession(pendingInvalidation.error.message, { isTuning: false });
+          return;
+        }
+
+        updateState({
+          isTuning: false,
+          errorMessage:
+            err instanceof ApiRequestError
+              ? err.message
+              : "Unable to change video quality. Please try again.",
         });
         if (state.session) {
           scheduleHeartbeat(mutationGen, POST_RETUNE_HEARTBEAT_DELAY_MS);

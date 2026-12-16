@@ -1,13 +1,16 @@
 import { randomBytes } from "node:crypto";
 import path from "node:path";
 import {
+  DEFAULT_HLS_VARIANT,
   HLS_VARIANTS,
   StreamValidationError,
   isHdhrTranscodeProfile,
+  isHlsVariant,
+  type HlsVariant,
   type TranscodeProfile,
 } from "./types.js";
 
-export { HLS_VARIANTS };
+export { DEFAULT_HLS_VARIANT, HLS_VARIANTS };
 
 export const DEFAULT_HLS_OUTPUT_ROOT = "/tmp/subcarrier/hls";
 
@@ -177,13 +180,114 @@ export function resolveGenerationDir(hlsOutputRoot: string, generationId: string
   return resolvedGenDir;
 }
 
+export interface HlsVariantSpec {
+  readonly name: HlsVariant;
+  readonly width: number;
+  readonly height: number;
+  readonly videoBitrate: string;
+  readonly maxrate: string;
+  readonly bufsize: string;
+  readonly audioBitrate: string;
+}
+
+const HLS_VARIANT_SPECS: Readonly<Record<HlsVariant, HlsVariantSpec>> = {
+  "720p": {
+    name: "720p",
+    width: 1280,
+    height: 720,
+    videoBitrate: "2800k",
+    maxrate: "3000k",
+    bufsize: "5600k",
+    audioBitrate: "128k",
+  },
+  "540p": {
+    name: "540p",
+    width: 960,
+    height: 540,
+    videoBitrate: "1500k",
+    maxrate: "1650k",
+    bufsize: "3000k",
+    audioBitrate: "128k",
+  },
+  "360p": {
+    name: "360p",
+    width: 640,
+    height: 360,
+    videoBitrate: "800k",
+    maxrate: "880k",
+    bufsize: "1600k",
+    audioBitrate: "96k",
+  },
+};
+
+export function validateHlsVariants(
+  variants?: readonly HlsVariant[],
+): readonly HlsVariant[] {
+  if (variants === undefined) {
+    return [DEFAULT_HLS_VARIANT];
+  }
+  if (!Array.isArray(variants) || variants.length === 0) {
+    throw new StreamValidationError(
+      "Invalid variants: must contain at least one HLS variant.",
+    );
+  }
+  const unique: HlsVariant[] = [];
+  for (const variant of variants) {
+    if (!isHlsVariant(variant)) {
+      throw new StreamValidationError(`Invalid HLS variant: ${String(variant)}.`);
+    }
+    if (!unique.includes(variant)) {
+      unique.push(variant);
+    }
+  }
+  return unique;
+}
+
 export interface BuildFfmpegHlsArgsInput {
   streamUrl: string;
   generationDir: string;
+  variants?: readonly HlsVariant[];
 }
 
 export function buildFfmpegHlsArgs(input: BuildFfmpegHlsArgsInput): string[] {
   const genDir = input.generationDir;
+  const variants = validateHlsVariants(input.variants);
+  const specs = variants.map((variant) => HLS_VARIANT_SPECS[variant]);
+
+  let filterComplex: string;
+  if (specs.length === 1) {
+    const spec = specs[0]!;
+    filterComplex = `[0:v]fps=30000/1001,scale=${spec.width}:${spec.height}:flags=bicubic[v${spec.height}]`;
+  } else {
+    const splitOutputs = specs.map((spec) => `[v${spec.height}in]`).join("");
+    const scaleChains = specs
+      .map(
+        (spec) =>
+          `[v${spec.height}in]scale=${spec.width}:${spec.height}:flags=bicubic[v${spec.height}]`,
+      )
+      .join(";");
+    filterComplex = `[0:v]fps=30000/1001,split=${specs.length}${splitOutputs};${scaleChains}`;
+  }
+
+  const mapArgs: string[] = [];
+  const videoBitrateArgs: string[] = [];
+  const audioBitrateArgs: string[] = [];
+  const varStreamMapEntries: string[] = [];
+
+  specs.forEach((spec, index) => {
+    mapArgs.push("-map", `[v${spec.height}]`, "-map", "0:a:0");
+    videoBitrateArgs.push(
+      `-b:v:${index}`,
+      spec.videoBitrate,
+      `-maxrate:v:${index}`,
+      spec.maxrate,
+      `-bufsize:v:${index}`,
+      spec.bufsize,
+    );
+    audioBitrateArgs.push(`-b:a:${index}`, spec.audioBitrate);
+    varStreamMapEntries.push(`v:${index},a:${index},name:${spec.name}`);
+  });
+
   return [
     "-hide_banner",
     "-loglevel",
@@ -197,19 +301,8 @@ export function buildFfmpegHlsArgs(input: BuildFfmpegHlsArgsInput): string[] {
     "-i",
     input.streamUrl,
     "-filter_complex",
-    "[0:v]fps=30000/1001,split=3[v720in][v540in][v360in];[v720in]scale=1280:720:flags=bicubic[v720];[v540in]scale=960:540:flags=bicubic[v540];[v360in]scale=640:360:flags=bicubic[v360]",
-    "-map",
-    "[v720]",
-    "-map",
-    "0:a:0",
-    "-map",
-    "[v540]",
-    "-map",
-    "0:a:0",
-    "-map",
-    "[v360]",
-    "-map",
-    "0:a:0",
+    filterComplex,
+    ...mapArgs,
     "-c:v",
     "libx264",
     "-preset",
@@ -226,24 +319,7 @@ export function buildFfmpegHlsArgs(input: BuildFfmpegHlsArgsInput): string[] {
     "0",
     "-x264-params",
     "keyint=60:min-keyint=60:scenecut=0:open-gop=0",
-    "-b:v:0",
-    "2800k",
-    "-maxrate:v:0",
-    "3000k",
-    "-bufsize:v:0",
-    "5600k",
-    "-b:v:1",
-    "1500k",
-    "-maxrate:v:1",
-    "1650k",
-    "-bufsize:v:1",
-    "3000k",
-    "-b:v:2",
-    "800k",
-    "-maxrate:v:2",
-    "880k",
-    "-bufsize:v:2",
-    "1600k",
+    ...videoBitrateArgs,
     "-c:a",
     "aac",
     "-profile:a",
@@ -252,12 +328,7 @@ export function buildFfmpegHlsArgs(input: BuildFfmpegHlsArgsInput): string[] {
     "48000",
     "-ac",
     "2",
-    "-b:a:0",
-    "128k",
-    "-b:a:1",
-    "128k",
-    "-b:a:2",
-    "96k",
+    ...audioBitrateArgs,
     "-f",
     "hls",
     "-hls_time",
@@ -271,7 +342,7 @@ export function buildFfmpegHlsArgs(input: BuildFfmpegHlsArgsInput): string[] {
     "-master_pl_name",
     "master.m3u8",
     "-var_stream_map",
-    "v:0,a:0,name:720p v:1,a:1,name:540p v:2,a:2,name:360p",
+    varStreamMapEntries.join(" "),
     "-hls_segment_filename",
     `${genDir}/%v/seg_%05d.ts`,
     `${genDir}/%v/index.m3u8`,

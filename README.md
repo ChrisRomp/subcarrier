@@ -57,7 +57,7 @@ TRUST_PROXY_SECRET=
 ```
 
 - `HDHOMERUN_URL`: **required for live TV**. The tuner's local base URL; it must be an HTTP(S) origin without a path. If omitted, the container starts but reports itself as unconfigured.
-- `HDHR_TRANSCODE_PROFILE`: optional; default `none`. Select `mobile` (or another documented HDHomeRun profile) only when the tuner supports device-side transcoding, such as an HDHomeRun EXTEND. The current default performs the browser ladder transcode in FFmpeg on the app host.
+- `HDHR_TRANSCODE_PROFILE`: optional; default `none`. Select `mobile` (or another documented HDHomeRun profile) only when the tuner supports device-side transcoding, such as an HDHomeRun EXTEND. The current default performs browser HLS transcoding in FFmpeg on the app host.
 - `FAVORITE_CHANNELS`: optional; default empty. The app automatically imports favorites marked in the HDHomeRun lineup (`Favorite: 1`). This setting adds other channel numbers to that favorite set. The UI sorts favorites numerically; this variable does not establish custom ordering.
 - `DEFAULT_CHANNEL_FILTER`: optional; default `favorites`. Controls which channel list filter tab is selected when opening the web UI (`favorites` or `all`).
 - `SUBCARRIER_HOST_BIND` / `SUBCARRIER_HOST_PORT`: optional Compose-only values; defaults `127.0.0.1` / `8080`.
@@ -90,8 +90,8 @@ Only `HDHOMERUN_URL` is required for live-TV operation. Omitted optional values 
 
 Subcarrier supports two possible stages of transcoding:
 
-1. **HDHomeRun device-side:** If `HDHR_TRANSCODE_PROFILE` is set to a supported EXTEND profile such as `mobile`, the tuner returns H.264 at that profile. This reduces the app host's decode/transcode workload but does not eliminate FFmpeg processing; Subcarrier still packages and produces browser HLS variants.
-2. **App-host FFmpeg:** FFmpeg converts the incoming stream to browser-compatible H.264 plus stereo AAC and creates the 720p, 540p, and 360p HLS variants. The current container command uses CPU software encoding (`libx264`) and does not select a GPU encoder.
+1. **HDHomeRun device-side:** If `HDHR_TRANSCODE_PROFILE` is set to a supported EXTEND profile such as `mobile`, the tuner returns H.264 at that profile. This reduces the app host's decode/transcode workload but does not eliminate FFmpeg processing; Subcarrier still packages and produces the browser HLS stream.
+2. **App-host FFmpeg:** FFmpeg converts the incoming stream to browser-compatible H.264 plus stereo AAC and encodes only the selected playback quality (`720p`, `540p`, or `360p`, defaulting to `720p`) per active stream to keep host CPU load low. When the session controller changes quality, the active stream is retuned to that variant. The current container command uses CPU software encoding (`libx264`) and does not select a GPU encoder.
 
 Intel Quick Sync, VA-API, NVENC, and other hardware encoders are **not enabled by the current implementation**. A compatible deployment could expose a Linux GPU device such as `/dev/dri/renderD128` to the container, but access to the device alone is not sufficient: the runtime image, FFmpeg build, encoder selection, scaling path, device permissions, and hardware error fallback would all need implementation and testing. Do not add a GPU device binding expecting it to activate automatically.
 
