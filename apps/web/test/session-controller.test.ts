@@ -2104,12 +2104,13 @@ describe("createWatchSessionController", () => {
       expect(controller.getState().session?.quality).toBe("720p");
       expect(controller.getState().isTuning).toBe(true);
 
-      // Second heartbeat fires at 30s and stays in-flight past 30s
+      // Second heartbeat fires at 30s and stays in-flight (below the 5s request deadline)
       await vi.advanceTimersByTimeAsync(15_000);
       expect(api.heartbeat).toHaveBeenCalledTimes(2);
       expect(secondHbSignal?.aborted).toBe(false);
 
-      await vi.advanceTimersByTimeAsync(5_000);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(secondHbSignal?.aborted).toBe(false);
       expect(controller.getState().session?.quality).toBe("720p");
       expect(controller.getState().isTuning).toBe(true);
 
