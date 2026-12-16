@@ -15,7 +15,7 @@ Subcarrier is a self-hosted web player for live TV from an HDHomeRun tuner. It p
 
 ## Stack and layout
 
-- Node.js 22 (22.13 or newer within the 22.x line), npm workspaces, and TypeScript
+- Node.js 26 (26.x LTS), npm workspaces, and TypeScript
 - `apps/api`: Fastify API, HDHomeRun/guide adapters, tuner broker, session control, and FFmpeg/HLS lifecycle
 - `apps/web`: React/Vite frontend with `hls.js` and native Safari HLS fallback
 - Vitest unit/integration tests and Playwright browser tests
