@@ -180,10 +180,10 @@ if [[ -n "${HDHOMERUN_URL}" && ( -n "${CHANNEL_720P:-}" || -n "${CHANNEL_1080I:-
         exit 1
       fi
 
-      echo "[${run_tag}] active ffmpeg command (URLs redacted):" | tee -a "${OUT_DIR}/03-benchmark.log"
+      echo "[${run_tag}] active ffmpeg command (URLs and generation IDs redacted):" | tee -a "${OUT_DIR}/03-benchmark.log"
       docker top "${cname}" -eo pid,args \
         | grep '[f]fmpeg' \
-        | sed -E 's#[a-zA-Z][a-zA-Z0-9+.-]*://[^[:space:]]+#<REDACTED_URL>#g' \
+        | sed -E -e 's#[a-zA-Z][a-zA-Z0-9+.-]*://[^[:space:]]+#<REDACTED_URL>#g' -e 's#gen-[A-Za-z0-9_-]+#<REDACTED_GENERATION_ID>#g' \
         | tee -a "${OUT_DIR}/03-benchmark.log"
 
       end_time=$(( $(date +%s) + SAMPLE_SECONDS ))

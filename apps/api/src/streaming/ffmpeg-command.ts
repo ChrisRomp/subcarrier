@@ -321,11 +321,11 @@ function buildVideoFilterComplex(
       scaleFilter = (spec) => `scale_vaapi=w=${spec.width}:h=${spec.height}:format=nv12`;
       break;
     case "qsv":
-      prefix = "[0:v]format=nv12|qsv,hwupload=extra_hw_frames=64,fps=30000/1001";
+      prefix = "[0:v]fps=30000/1001,format=nv12|qsv,hwupload=extra_hw_frames=64";
       scaleFilter = (spec) => `scale_qsv=w=${spec.width}:h=${spec.height}:format=nv12`;
       break;
     case "nvenc":
-      prefix = "[0:v]format=nv12|cuda,hwupload_cuda,fps=30000/1001";
+      prefix = "[0:v]fps=30000/1001,format=nv12|cuda,hwupload_cuda";
       scaleFilter = (spec) => `scale_cuda=w=${spec.width}:h=${spec.height}:format=nv12`;
       break;
   }

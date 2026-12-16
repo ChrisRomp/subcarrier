@@ -171,6 +171,7 @@ export async function startServer(
   };
 
   let closing = false;
+  let shutdownPromise: Promise<void> | null = null;
   const detachSignals = () => {
     for (const signal of SHUTDOWN_SIGNALS) {
       signalTarget.off(signal, onShutdownSignal);
@@ -183,7 +184,7 @@ export async function startServer(
     closing = true;
     detachSignals();
     const targetApp = app;
-    void (async () => {
+    shutdownPromise = (async () => {
       try {
         if (targetApp) {
           await targetApp.close();
@@ -236,8 +237,16 @@ export async function startServer(
       }
     });
 
+    for (const signal of SHUTDOWN_SIGNALS) {
+      signalTarget.on(signal, onShutdownSignal);
+    }
+
     if (isAppRuntime(runtime) && runtime.init) {
       const transcodeProfile = await runtime.init();
+      if (closing) {
+        await shutdownPromise;
+        return undefined;
+      }
       const logFields = {
         requested: transcodeProfile.requested,
         active: transcodeProfile.active,
@@ -263,12 +272,22 @@ export async function startServer(
       }
     }
 
+    if (closing) {
+      await shutdownPromise;
+      return undefined;
+    }
+
     await app.listen({ host, port });
-    for (const signal of SHUTDOWN_SIGNALS) {
-      signalTarget.on(signal, onShutdownSignal);
+    if (closing) {
+      await shutdownPromise;
+      return undefined;
     }
     return app;
   } catch (error) {
+    if (closing) {
+      await shutdownPromise;
+      return undefined;
+    }
     reportError(app, env, error);
     detachSignals();
     if (app) {

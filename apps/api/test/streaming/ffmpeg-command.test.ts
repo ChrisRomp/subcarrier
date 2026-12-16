@@ -471,7 +471,7 @@ describe("ffmpeg-command", () => {
         ]),
       );
       expect(args[args.indexOf("-filter_complex") + 1]).toBe(
-        "[0:v]format=nv12|qsv,hwupload=extra_hw_frames=64,fps=30000/1001,scale_qsv=w=960:h=540:format=nv12[v540]",
+        "[0:v]fps=30000/1001,format=nv12|qsv,hwupload=extra_hw_frames=64,scale_qsv=w=960:h=540:format=nv12[v540]",
       );
       expect(args[args.indexOf("-c:v") + 1]).toBe("h264_qsv");
       expect(args[args.indexOf("-forced_idr") + 1]).toBe("1");
@@ -498,7 +498,7 @@ describe("ffmpeg-command", () => {
         expect.arrayContaining(["-init_hw_device", "cuda=cu", "-filter_hw_device", "cu"]),
       );
       expect(args[args.indexOf("-filter_complex") + 1]).toBe(
-        "[0:v]format=nv12|cuda,hwupload_cuda,fps=30000/1001,split=2[v720in][v360in];[v720in]scale_cuda=w=1280:h=720:format=nv12[v720];[v360in]scale_cuda=w=640:h=360:format=nv12[v360]",
+        "[0:v]fps=30000/1001,format=nv12|cuda,hwupload_cuda,split=2[v720in][v360in];[v720in]scale_cuda=w=1280:h=720:format=nv12[v720];[v360in]scale_cuda=w=640:h=360:format=nv12[v360]",
       );
       expect(args[args.indexOf("-c:v") + 1]).toBe("h264_nvenc");
       expect(args[args.indexOf("-preset") + 1]).toBe("p4");

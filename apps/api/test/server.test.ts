@@ -346,6 +346,76 @@ describe("startServer", () => {
     }
   });
 
+  it("aborts in-flight hardware probe and skips listen when SIGTERM arrives during runtime.init()", async () => {
+    const port = await getFreePort();
+    const signalTarget = new EventEmitter();
+    let probeStarted!: () => void;
+    const probeStartedPromise = new Promise<void>((resolve) => {
+      probeStarted = resolve;
+    });
+    let observedAbort = false;
+
+    const probeTranscode = vi.fn(
+      async (input: { signal?: AbortSignal }) =>
+        await new Promise<{
+          requested: "vaapi";
+          active: "vaapi";
+          fallbackPolicy: "fail";
+          fallbackActive: false;
+          ready: false;
+          reason: "probe_failed";
+          diagnostic: string;
+        }>((resolve) => {
+          probeStarted();
+          input.signal?.addEventListener(
+            "abort",
+            () => {
+              observedAbort = true;
+              resolve({
+                requested: "vaapi",
+                active: "vaapi",
+                fallbackPolicy: "fail",
+                fallbackActive: false,
+                ready: false,
+                reason: "probe_failed",
+                diagnostic: "aborted",
+              });
+            },
+            { once: true },
+          );
+        }),
+    );
+
+    const config = loadAppConfig({
+      HDHOMERUN_URL: "http://192.168.50.10",
+      TRANSCODE_HW_ACCEL: "vaapi",
+    });
+    const runtime = createRuntime(config, { probeTranscode });
+    const app = buildApp({ runtime });
+    const listenSpy = vi.spyOn(app, "listen");
+
+    const startPromise = startServer({
+      app,
+      runtime,
+      env: { HOST: "127.0.0.1", PORT: String(port), NODE_ENV: "test" },
+      signalTarget,
+    });
+
+    await probeStartedPromise;
+    expect(signalTarget.listenerCount("SIGTERM")).toBe(1);
+    expect(signalTarget.listenerCount("SIGINT")).toBe(1);
+
+    signalTarget.emit("SIGTERM");
+    const started = await startPromise;
+
+    expect(started).toBeUndefined();
+    expect(observedAbort).toBe(true);
+    expect(listenSpy).not.toHaveBeenCalled();
+    expect(signalTarget.listenerCount("SIGTERM")).toBe(0);
+    expect(signalTarget.listenerCount("SIGINT")).toBe(0);
+    expect(process.exitCode).toBeUndefined();
+  });
+
   it("forwards StreamLogger calls to Fastify app.log once app is created", async () => {
     const appRef: { current: ReturnType<typeof buildApp> | undefined } = { current: undefined };
     const streamLogger = createFastifyStreamLogger(() => appRef.current);
