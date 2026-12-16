@@ -100,9 +100,9 @@ By default (`TRANSCODE_HW_ACCEL=cpu`), Subcarrier uses software `libx264` encodi
 
 On Linux hosts with a supported GPU, you can opt into hardware acceleration with `TRANSCODE_HW_ACCEL`:
 
-- `vaapi`: Linux VA-API (`h264_vaapi` + `scale_vaapi`) for Intel (`iHD`/`i965`) and AMD (`Mesa`) GPUs via `/dev/dri/renderD128`. Startup probing automatically negotiates low-power (`-low_power 1`) and rate-control (`VBR` vs `CQP`) modes so hosts without Intel HuC firmware still work.
-- `qsv`: Intel Quick Sync Video (`h264_qsv` + `scale_qsv`), derived from VA-API on `linux/amd64`.
-- `nvenc`: NVIDIA NVENC (`h264_nvenc` + `scale_cuda`) with the NVIDIA Container Toolkit.
+- `vaapi`: Linux VA-API (`h264_vaapi` + `deinterlace_vaapi` + `scale_vaapi`) for Intel (`iHD`/`i965`) and AMD (`Mesa`) GPUs via `/dev/dri/renderD128`. Startup probing verifies VPP deinterlacing and automatically negotiates low-power (`-low_power 1`) and rate-control (`VBR` vs `CQP`) modes so hosts without Intel HuC firmware still work.
+- `qsv`: Intel Quick Sync Video (`h264_qsv` + `vpp_qsv` + `scale_qsv`), derived from VA-API on `linux/amd64`.
+- `nvenc`: NVIDIA NVENC (`h264_nvenc` + `yadif_cuda` + `scale_cuda`) with the NVIDIA Container Toolkit.
 - `auto`: Probes `vaapi`, `qsv`, then `nvenc` at startup and falls back to `cpu` if none succeed.
 
 ### Enabling VA-API / Quick Sync with Docker Compose
