@@ -4,13 +4,13 @@ Subcarrier is a self-hosted web player for live TV from an HDHomeRun tuner. It p
 
 ## Features
 
-- Live browser playback through HLS with H.264 video and stereo AAC audio
+- Live browser playback through HLS with H.264 video, stereo AAC audio, automatic deinterlacing of interlaced broadcasts, and opt-in Linux GPU transcoding (VA-API, Intel Quick Sync, NVIDIA NVENC)
 - One upstream tuner connection per active channel; viewers of the same channel share it
-- Two-tuner-aware controller/follower sessions with no silent eviction
+- Multi-tuner-aware controller/follower sessions with no silent eviction
 - Favorites, search, and an all-channel list
 - Current and next program data from the HDHomeRun guide service
-- Manual 720p, 540p, and 360p browser playback selection
-- Graceful stream generation handoff during channel switches
+- Manual 720p, 540p, and 360p browser playback selection (single-variant on-demand encoding), Jump to live, and locked 1× live playback
+- Graceful stream generation handoff during channel and quality switches
 - Anonymous access by default; place it behind the network or access-control layer of your choice
 
 ## Stack and layout
@@ -57,7 +57,7 @@ TRUST_PROXY_SECRET=
 ```
 
 - `HDHOMERUN_URL`: **required for live TV**. The tuner's local base URL; it must be an HTTP(S) origin without a path. If omitted, the container starts but reports itself as unconfigured.
-- `HDHR_TRANSCODE_PROFILE`: optional; default `none`. Select `mobile` (or another documented HDHomeRun profile) only when the tuner supports device-side transcoding, such as an HDHomeRun EXTEND. The current default performs browser HLS transcoding in FFmpeg on the app host.
+- `HDHR_TRANSCODE_PROFILE`: optional; default `none`. Valid values: `none`, `heavy`, `mobile`, `internet720`, `internet540`, `internet480`, `internet360`, `internet240`. Select a profile such as `mobile` only when the tuner supports device-side transcoding (for example, an HDHomeRun EXTEND). The current default performs browser HLS transcoding in FFmpeg on the app host.
 - `FAVORITE_CHANNELS`: optional; default empty. The app automatically imports favorites marked in the HDHomeRun lineup (`Favorite: 1`). This setting adds other channel numbers to that favorite set. The UI sorts favorites numerically; this variable does not establish custom ordering.
 - `DEFAULT_CHANNEL_FILTER`: optional; default `favorites`. Controls which channel list filter tab is selected when opening the web UI (`favorites` or `all`).
 - `SUBCARRIER_HOST_BIND` / `SUBCARRIER_HOST_PORT`: optional Compose-only values; defaults `127.0.0.1` / `8080`.
@@ -77,12 +77,12 @@ The other runtime settings are optional and normally keep their defaults:
 | `GUIDE_REFRESH_INTERVAL_MS` | `900000` | Normal guide refresh interval (15 minutes). |
 | `HLS_ROOT` | `/tmp/subcarrier/hls` | Disposable generated-playlist root. |
 | `STREAM_HEARTBEAT_INTERVAL_MS` | `15000` | Browser viewer heartbeat interval. |
-| `STREAM_IDLE_TIMEOUT_MS` | `30000` | Viewer expiry; must be greater than the heartbeat interval. |
+| `STREAM_IDLE_TIMEOUT_MS` | `30000` | Viewer expiry; must exceed `STREAM_HEARTBEAT_INTERVAL_MS` by at least `13000` ms. |
 | `STREAM_IDLE_GRACE_MS` | `5000` | Delay before the last viewer's idle tuner is released. |
 | `FFMPEG_BIN` | `ffmpeg` | FFmpeg executable path/name. |
 | `TRANSCODE_HW_ACCEL` | `cpu` | FFmpeg video transcode backend: `cpu`, `auto`, `vaapi`, `qsv`, or `nvenc`. |
 | `TRANSCODE_HW_FALLBACK` | `cpu` (`cpu`/`auto`), `fail` (explicit HW) | Behavior when hardware transcoding is unavailable: `cpu` or `fail`. |
-| `TRANSCODE_HW_DEVICE` | `/dev/dri/renderD128` | Linux DRM render node path for `vaapi` and `qsv` modes. |
+| `TRANSCODE_HW_DEVICE` | `/dev/dri/renderD128` | Linux DRM render node path for `vaapi` and `qsv` modes (must be an absolute `/dev/...` path). |
 
 Only `HDHOMERUN_URL` is required for live-TV operation. Omitted optional values use the defaults above.
 
@@ -96,7 +96,7 @@ Subcarrier supports two possible stages of transcoding:
 1. **HDHomeRun device-side:** If `HDHR_TRANSCODE_PROFILE` is set to a supported EXTEND profile such as `mobile`, the tuner returns H.264 at that profile. This reduces the app host's decode/transcode workload but does not eliminate FFmpeg processing; Subcarrier still packages and produces the browser HLS stream.
 2. **App-host FFmpeg:** FFmpeg converts the incoming stream to browser-compatible H.264 plus stereo AAC and encodes only the selected playback quality (`720p`, `540p`, or `360p`, defaulting to `720p`) per active stream. When the session controller changes quality, the active stream is retuned to that variant.
 
-By default (`TRANSCODE_HW_ACCEL=cpu`), Subcarrier uses software `libx264` encoding so deployments without GPU passthrough (such as macOS Docker VMs or CPU-only servers) work out of the box.
+By default (`TRANSCODE_HW_ACCEL=cpu`), Subcarrier uses software `libx264` encoding with `bwdif` (`deint=interlaced`) deinterlacing so deployments without GPU passthrough (such as macOS Docker VMs or CPU-only servers) work out of the box.
 
 On Linux hosts with a supported GPU, you can opt into hardware acceleration with `TRANSCODE_HW_ACCEL`:
 
@@ -155,6 +155,18 @@ The application process listens on `0.0.0.0:8080` inside the container; the host
 
 ## Direct Docker run
 
+Pre-built multi-architecture images (`linux/amd64` and `linux/arm64`) are published to GitHub Container Registry from `main` as `ghcr.io/chrisromp/subcarrier:main` (and immutable `:sha-<commit>` tags):
+
+```sh
+docker run --rm \
+  -p 127.0.0.1:8080:8080 \
+  -e HDHOMERUN_URL=http://<hdhomerun-host> \
+  -e HDHR_TRANSCODE_PROFILE=none \
+  ghcr.io/chrisromp/subcarrier:main
+```
+
+Or build and run locally from a checkout:
+
 ```sh
 docker build -t subcarrier:local .
 docker run --rm \
@@ -190,4 +202,4 @@ npm run test:e2e
 
 ## Verification
 
-The repository includes unit and integration coverage for discovery, lineup/guide normalization, two-tuner sharing, controller/follower sessions, heartbeat expiry, FFmpeg argument generation, HLS readiness and generation handoff, route security, and browser session behavior. Playwright covers the responsive watch UI, busy/DRM errors, reload restoration, quality switching, and stale-state recovery.
+The repository includes unit and integration coverage for discovery, lineup/guide normalization, multi-tuner sharing, controller/follower sessions, heartbeat expiry, FFmpeg argument generation and hardware transcode probing, HLS readiness and generation handoff, route security and HLS rate limiting, and browser session behavior. Playwright covers the responsive watch UI, busy/DRM errors, reload restoration, quality switching, and stale-state recovery.
