@@ -3,7 +3,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import { createHdhrClient, HdhrClientError } from "../src/hdhr/client.js";
-import { sanitizeHdhrImageUrl } from "../src/hdhr/types.js";
+import {
+  MAX_HDHR_PHYSICAL_TUNERS,
+  sanitizeHdhrImageUrl,
+} from "../src/hdhr/types.js";
 
 const fixturesDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "fixtures");
 
@@ -19,6 +22,40 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe("HdhrClient discover and lineup", () => {
+  it("accepts the maximum supported physical tuner count", async () => {
+    const rawDiscover = {
+      ...loadFixture<Record<string, unknown>>("discover.json"),
+      TunerCount: MAX_HDHR_PHYSICAL_TUNERS,
+    };
+    const fetchMock = vi.fn(async () => jsonResponse(rawDiscover));
+    const client = createHdhrClient({
+      baseUrl: "http://hdhr.example.test",
+      fetch: fetchMock,
+      timeoutMs: 1_000,
+    });
+
+    await expect(client.discover()).resolves.toMatchObject({
+      tunerCount: MAX_HDHR_PHYSICAL_TUNERS,
+    });
+  });
+
+  it("rejects a discovered physical tuner count above the maximum", async () => {
+    const rawDiscover = {
+      ...loadFixture<Record<string, unknown>>("discover.json"),
+      TunerCount: MAX_HDHR_PHYSICAL_TUNERS + 1,
+    };
+    const fetchMock = vi.fn(async () => jsonResponse(rawDiscover));
+    const client = createHdhrClient({
+      baseUrl: "http://hdhr.example.test",
+      fetch: fetchMock,
+      timeoutMs: 1_000,
+    });
+
+    await expect(client.discover()).rejects.toSatisfy((error: unknown) => {
+      return error instanceof HdhrClientError && error.code === "MALFORMED_RESPONSE";
+    });
+  });
+
   it("normalizes /discover.json and strips upstream URLs and DeviceAuth", async () => {
     const rawDiscover = {
       ...loadFixture<Record<string, unknown>>("discover.json"),

@@ -221,8 +221,16 @@ export function createApiClient(fetchImpl: typeof fetch = fetch): ApiClient {
         };
       }
 
-      // Follower: create new session; caller leaves the old session only after accepting the switch.
-      return client.startWatch(targetChannelId, quality);
+      // The caller leaves the old follower session only after accepting the replacement.
+      return postJson<WatchSession>(
+        "/api/watch",
+        {
+          channelId: targetChannelId,
+          ...(quality !== undefined ? { quality } : {}),
+          replacementLeaseId: currentSession.leaseId,
+        },
+        { token: currentSession.token },
+      );
     },
   };
 

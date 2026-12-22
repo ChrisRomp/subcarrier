@@ -1,4 +1,5 @@
 import path from "node:path";
+import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildApp, resolveWebRoot } from "../src/app.js";
@@ -23,6 +24,36 @@ describe("GET /api/health", () => {
     expect(response.statusCode).toBe(200);
     expect(response.json()).toEqual({ status: "ok", service: "subcarrier" });
   });
+});
+
+it("logs route templates and status without playback capabilities or query strings", async () => {
+  const output: string[] = [];
+  const app = buildApp({
+    logger: true,
+    logStream: new Writable({ write(chunk, _encoding, done) {
+      output.push(String(chunk));
+      done();
+    } }),
+    webRoot: "/nonexistent/web-root",
+  });
+  try {
+    app.get("/test/safe-error", () => {
+      throw Object.assign(new Error("private-error-detail"), { code: "EIO" });
+    });
+    const response = await app.inject({ url: "/hls/lease-log-fixture/gen-log-fixture/master.m3u8?diagnostic=query-fixture" });
+    expect(response.statusCode).toBe(503);
+    await app.inject({ url: "/not-found?diagnostic=query-fixture" });
+    expect((await app.inject({ url: "/test/safe-error" })).statusCode).toBe(500);
+    const logs = output.join("");
+    expect(logs).toContain('"route":"/hls/:leaseId/:generationId/*"');
+    expect(logs).toContain('"statusCode":503');
+    expect(logs).toContain('"errorCode":"EIO"');
+    for (const sensitive of ["lease-log-fixture", "gen-log-fixture", "query-fixture", "private-error-detail"]) {
+      expect(logs).not.toContain(sensitive);
+    }
+  } finally {
+    await app.close();
+  }
 });
 
 describe("resolveWebRoot", () => {

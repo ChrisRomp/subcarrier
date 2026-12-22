@@ -402,7 +402,7 @@ describe("GET /hls/:leaseId/:generationId/*", () => {
   }, 15_000);
 
   it("rejects cross-site HLS requests without consuming an active lease's quota", async () => {
-    app = createApp({ runtime: createRuntimeWithStream(activeStatus()) });
+    app = createApp({ runtime: createRuntimeWithStream(activeStatus()), allowedHosts: "subcarrier.example.test" });
     const unknownUrl = "/hls/lease-unknown/gen-active-001/master.m3u8";
     const activeUrl = "/hls/lease-1/gen-active-001/master.m3u8";
 

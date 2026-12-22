@@ -1,5 +1,5 @@
 import { spawn as nodeSpawn } from "node:child_process";
-import { mkdir, readFile, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, readFile, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import {
   DEFAULT_HLS_OUTPUT_ROOT,
@@ -64,13 +64,68 @@ const defaultClock: Clock = {
 };
 
 const defaultFs: FsHelpers = {
-  mkdir: async (dirPath, options) => {
-    await mkdir(dirPath, options);
-  },
+  lstat: (dirPath) => lstat(dirPath),
+  mkdir: (dirPath, options) => mkdir(dirPath, options),
   readFile: (filePath, encoding) => readFile(filePath, encoding),
   stat: (filePath) => stat(filePath),
   rm: (targetPath, options) => rm(targetPath, options),
 };
+
+const PRIVATE_DIRECTORY = { recursive: false, mode: 0o700 } as const;
+
+async function inspectDirectory(fs: FsHelpers, dir: string, createIfMissing: boolean) {
+  try {
+    return await fs.lstat(dir);
+  } catch (err) {
+    if (!createIfMissing || (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  try {
+    await fs.mkdir(dir, PRIVATE_DIRECTORY);
+  } catch (err) {
+    // Another start may have created it. Never assume who won the race.
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+  }
+  return fs.lstat(dir);
+}
+
+async function checkOutputPath(
+  fs: FsHelpers,
+  root: string,
+  operation: { action: "allocate" } | { action: "cleanup"; generationDir: string },
+): Promise<void> {
+  const uid = process.geteuid?.();
+  if (uid === undefined) {
+    throw new StreamValidationError("Cannot verify HLS output directory ownership.");
+  }
+
+  // Check parents before descending. A sticky shared parent (e.g. /tmp) protects
+  // its entries only if both the parent and the next component have trusted owners.
+  const directories: string[] = [];
+  for (let dir = root; ; dir = path.dirname(dir)) {
+    directories.push(dir);
+    if (dir === path.dirname(dir)) break;
+  }
+  directories.reverse();
+  if (operation.action === "cleanup") {
+    const { generationDir } = operation;
+    if (resolveGenerationDir(root, path.basename(generationDir)) !== generationDir) {
+      throw new StreamValidationError("Invalid HLS cleanup target.");
+    }
+    directories.push(generationDir);
+  }
+  for (const dir of directories) {
+    const info = await inspectDirectory(fs, dir, operation.action === "allocate");
+    const requirePrivate =
+      dir === root || (operation.action === "cleanup" && dir === operation.generationDir);
+    const trusted = requirePrivate
+      ? info.uid === uid && (info.mode & 0o777) === 0o700
+      : (info.uid === 0 || info.uid === uid) &&
+        ((info.mode & 0o022) === 0 || (info.mode & 0o1000) !== 0);
+    if (!info.isDirectory() || !trusted) {
+      throw new StreamValidationError("Unsafe HLS output directory or ancestor.");
+    }
+  }
+}
 
 const noopLogger: StreamLogger = {
   info() {},
@@ -747,17 +802,19 @@ export class FfmpegHlsManager {
       transcodeProfile: resolvedTranscodeProfile,
     });
 
-    await this.fsHelpers.mkdir(generationDir, { recursive: true, mode: 0o770 });
-    for (const variant of variants) {
-      await this.fsHelpers.mkdir(path.join(generationDir, variant), {
-        recursive: true,
-        mode: 0o770,
-      });
-    }
-
-    if (this.shuttingDown) {
+    await checkOutputPath(this.fsHelpers, this.hlsOutputRoot, { action: "allocate" });
+    // A collision must fail outside rollback: we don't own an existing generation.
+    await this.fsHelpers.mkdir(generationDir, PRIVATE_DIRECTORY);
+    try {
+      for (const variant of variants) {
+        await this.fsHelpers.mkdir(path.join(generationDir, variant), PRIVATE_DIRECTORY);
+      }
+      if (this.shuttingDown) {
+        throw new StreamConflictError("Stream manager is shutting down.");
+      }
+    } catch (err) {
       await this.removeDirectorySafe(generationDir);
-      throw new StreamConflictError("Stream manager is shutting down.");
+      throw err;
     }
 
     const redactContext = { streamUrl, tunerHost };
@@ -1383,9 +1440,15 @@ export class FfmpegHlsManager {
 
   private async removeDirectorySafe(dirPath: string): Promise<void> {
     try {
+      await checkOutputPath(this.fsHelpers, this.hlsOutputRoot, {
+        action: "cleanup",
+        generationDir: dirPath,
+      });
       await this.fsHelpers.rm(dirPath, { recursive: true, force: true });
-    } catch {
-      this.logger.warn("failed to remove hls generation directory", { dirPath });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        this.logger.warn("failed to remove hls generation directory");
+      }
     }
   }
 

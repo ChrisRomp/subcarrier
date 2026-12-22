@@ -5,6 +5,9 @@ import type { FsHelpers } from "../../src/streaming/types.js";
 
 function createMemoryFs(files: Record<string, string>): FsHelpers {
   return {
+    async lstat() {
+      return { uid: process.geteuid!(), mode: 0o700, isDirectory: () => true };
+    },
     async mkdir() {},
     async readFile(filePath: string) {
       if (!(filePath in files)) {

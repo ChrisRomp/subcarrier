@@ -22,6 +22,7 @@ export type {
   LeaveResult,
   StreamDriver,
   StreamGenerationInfo,
+  StreamMutationOptions,
   StreamRetuneRequest,
   StreamStartRequest,
   StreamStopRequest,

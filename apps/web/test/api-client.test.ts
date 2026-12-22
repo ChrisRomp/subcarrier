@@ -164,10 +164,18 @@ describe("createApiClient", () => {
     };
 
     const client = createApiClient(fetchMock);
-    const next = await client.switchChannel(current, "9.1");
+    const next = await client.switchChannel(current, "9.1", "540p");
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0]![0]).toBe("/api/watch");
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe("/api/watch");
+    expect(init?.method).toBe("POST");
+    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer tok-old");
+    expect(JSON.parse(String(init?.body))).toEqual({
+      channelId: "9.1",
+      quality: "540p",
+      replacementLeaseId: "lease-1",
+    });
     expect(next.leaseId).toBe("lease-2");
     expect(next.token).toBe("tok-new");
   });
@@ -198,7 +206,13 @@ describe("createApiClient", () => {
     );
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0]![0]).toBe("/api/watch");
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe("/api/watch");
+    expect(new Headers(init?.headers).get("authorization")).toBe("Bearer tok-old");
+    expect(JSON.parse(String(init?.body))).toEqual({
+      channelId: "9.1",
+      replacementLeaseId: "lease-1",
+    });
   });
 
   it("forwards AbortSignal on heartbeat and rethrows AbortError without wrapping as network_error", async () => {

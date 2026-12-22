@@ -223,6 +223,7 @@ export async function startServer(
         trustProxy,
         trustProxyHops,
         trustProxySecret,
+        ...(env.ALLOWED_HOSTS !== undefined ? { allowedHosts: env.ALLOWED_HOSTS } : {}),
         logger: env.NODE_ENV === "production",
       });
       appOwnsRuntime = appRuntime !== null;

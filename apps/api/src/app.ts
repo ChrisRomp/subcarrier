@@ -8,11 +8,13 @@ import rateLimit from "@fastify/rate-limit";
 import fastifyStatic from "@fastify/static";
 import { Address6 } from "ip-address";
 import Fastify, {
+  LogController,
   type FastifyInstance,
   type FastifyReply,
   type FastifyRequest,
 } from "fastify";
 import { z } from "zod";
+import { MAX_HDHR_PHYSICAL_TUNERS, type HdhrTunerStatus } from "./hdhr/types.js";
 import {
   scopeTrustProxy,
   type AppRuntime,
@@ -43,6 +45,7 @@ const watchRequestSchema = z
       .max(32)
       .regex(CHANNEL_ID_RE, "Invalid channelId format"),
     quality: z.enum(HLS_VARIANTS).optional(),
+    replacementLeaseId: z.string().regex(LEASE_ID_PARAM_RE).optional(),
   })
   .strict();
 
@@ -73,11 +76,42 @@ export interface CreateAppOptions {
   trustProxy?: TrustProxyConfig;
   trustProxyHops?: number;
   trustProxySecret?: string | null;
+  allowedHosts?: string;
   logger?: boolean;
+  logStream?: { write(message: string): void };
   webRoot?: string;
 }
 
 const PROXY_SECRET_HEADER = "x-subcarrier-proxy-secret";
+const SAFE_HTTP_ERROR_CODES = new Set([
+  "EACCES", "ECONNREFUSED", "ECONNRESET", "EIO", "EMFILE", "ENFILE", "ENOENT",
+  "ENOSPC", "EPERM", "EPIPE", "ETIMEDOUT",
+]);
+const STATUS_REFRESH_INTERVAL_MS = 1_000;
+const HOST_AUTHORITY_RE = /^(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::([0-9]{1,5}))?$/i;
+const DNS_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+function parseAllowedHosts(raw: string | undefined): Set<string> {
+  const entries = raw?.trim() ? raw.split(",").map((value) => value.trim().toLowerCase()) : [];
+  for (const host of entries) {
+    if (host.length > 253 || !host.split(".").every((label) => DNS_LABEL_RE.test(label))) {
+      throw new Error("ALLOWED_HOSTS must contain only comma-separated DNS hostnames without ports or wildcards");
+    }
+  }
+  return new Set(entries);
+}
+
+function isAllowedHost(authority: string, names: ReadonlySet<string>): boolean {
+  const match = HOST_AUTHORITY_RE.exec(authority.toLowerCase());
+  if (!match || (match[2] !== undefined && Number(match[2]) > 65_535)) {
+    return false;
+  }
+  const host = match[1] ?? "";
+  if (host.startsWith("[")) {
+    return isIP(host.slice(1, -1)) === 6;
+  }
+  return host === "localhost" || isIP(host) === 4 || names.has(host);
+}
 
 const LOG_REDACT_PATHS = [
   "req.headers.authorization",
@@ -165,12 +199,30 @@ function requireRuntime(
 function syncBrokerTunerIds(runtime: AppRuntime, tunerCount: number | undefined) {
   if (
     tunerCount !== undefined &&
+    Number.isSafeInteger(tunerCount) &&
     tunerCount > 0 &&
+    tunerCount <= MAX_HDHR_PHYSICAL_TUNERS &&
     runtime.broker.getSnapshot().tunerIds.length === 0
   ) {
     const ids = Array.from({ length: tunerCount }, (_, i) => `tuner${i}`);
     runtime.broker.setTunerIds(ids);
   }
+}
+
+function createTunerStatusReader() {
+  let latest: Promise<HdhrTunerStatus[]> | undefined;
+  let refreshAfter = 0;
+  return (active: AppRuntime): Promise<HdhrTunerStatus[]> => {
+    if (!latest || performance.now() >= refreshAfter) {
+      // Share pending work and also hold either result briefly after settlement.
+      // Only presentation uses this cache; allocation still checks live hardware.
+      refreshAfter = Infinity;
+      latest = Promise.resolve()
+        .then(() => active.hdhrClient.getStatus())
+        .finally(() => { refreshAfter = performance.now() + STATUS_REFRESH_INTERVAL_MS; });
+    }
+    return latest;
+  };
 }
 
 function buildHlsUrl(leaseId: string, generation: string): string {
@@ -196,6 +248,9 @@ function extractBearerToken(request: FastifyRequest): string | null {
 type BrokerFailureReason =
   | "invalid"
   | "busy"
+  | "overloaded"
+  | "cancelled"
+  | "viewer_limit"
   | "unavailable"
   | "stream_error"
   | "transcode_unavailable"
@@ -217,6 +272,17 @@ function sendBrokerError(reply: FastifyReply, reason: BrokerFailureReason) {
       return sendError(reply, 404, "session_not_found", "Watch session not found");
     case "busy":
       return sendError(reply, 409, "tuner_busy", "All tuners are currently busy");
+    case "overloaded":
+      return sendError(
+        reply.header("retry-after", "1"),
+        429,
+        "broker_overloaded",
+        "Tuner operations are busy. Try again shortly.",
+      );
+    case "viewer_limit":
+      return sendError(reply, 429, "viewer_limit", "The maximum number of watch sessions is active");
+    case "cancelled":
+      return sendError(reply, 408, "request_cancelled", "Stream change cancelled");
     case "stream_error":
       return sendError(reply, 502, "stream_error", "Failed to start or retune stream");
     case "transcode_unavailable":
@@ -473,6 +539,8 @@ export function resolveWebRoot(moduleUrl: string = import.meta.url): string {
 
 export function createApp(options: CreateAppOptions = {}): FastifyInstance {
   const runtime = options.runtime ?? null;
+  const allowedHosts = parseAllowedHosts(options.allowedHosts);
+  const readTunerStatus = createTunerStatusReader();
   const trustProxyOption = options.trustProxy ?? false;
   const trustProxyHops = options.trustProxyHops ?? 1;
   const trustProxySecret = options.trustProxySecret ?? null;
@@ -486,15 +554,29 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
   const app = Fastify({
     logger: enableLogger
       ? {
+          ...(options.logStream ? { stream: options.logStream } : {}),
           redact: {
             paths: LOG_REDACT_PATHS,
             censor: "[REDACTED]",
           },
         }
       : false,
+    // Default access and not-found messages include raw URLs (HLS capabilities).
+    logController: new LogController({ disableRequestLogging: true }),
     trustProxy,
     bodyLimit: 16 * 1024,
   });
+
+  if (enableLogger) {
+    app.addHook("onResponse", async (request, reply) => {
+      request.log.info({
+        method: request.method,
+        route: request.routeOptions.url ?? "unmatched",
+        statusCode: reply.statusCode,
+        responseTime: reply.elapsedTime,
+      }, "request completed");
+    });
+  }
 
   if (runtime) {
     app.addHook("onClose", async () => {
@@ -532,7 +614,9 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
       return sendError(reply, statusCode, "request_error", "Request failed");
     }
 
-    request.log.error(error);
+    const code = error instanceof Error && "code" in error ? error.code : undefined;
+    const errorCode = typeof code === "string" && SAFE_HTTP_ERROR_CODES.has(code) ? code : "unexpected";
+    request.log.error({ route: request.routeOptions.url ?? "unmatched", errorCode }, "request failed");
     return sendError(reply, 500, "internal_error", "Internal server error");
   });
 
@@ -540,11 +624,14 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
   // requests reach the quota. Headerless native/CLI clients remain supported,
   // but made-up paths cannot consume the playback bucket.
   app.addHook("onRequest", async (request, reply) => {
+    if (!isAllowedHost(request.host, allowedHosts)) {
+      return sendError(reply, 403, "host_not_allowed", "Request host is not allowed");
+    }
     const method = request.method.toUpperCase();
-    const pathname = request.url.split("?", 1)[0] ?? "";
+    const route = request.routeOptions.url ?? "";
     const isHlsRead =
       (method === "GET" || method === "HEAD") &&
-      request.routeOptions.url === "/hls/:leaseId/:generationId/*";
+      route === "/hls/:leaseId/:generationId/*";
     if (isHlsRead) {
       const crossSiteRejection = rejectCrossSiteRequest(request, reply);
       if (crossSiteRejection) {
@@ -571,16 +658,19 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
       return;
     }
 
-    if (method === "GET" || method === "HEAD" || method === "OPTIONS") {
+    if (method === "GET" || method === "HEAD") {
+      if (route === "/api/tuners" || route === "/api/channels") {
+        return rejectCrossSiteRequest(request, reply);
+      }
       return;
     }
-    if (!pathname.startsWith("/api/")) {
+    if (method === "OPTIONS" || !route.startsWith("/api/")) {
       return;
     }
 
     const contentType = request.headers["content-type"];
     const allowEmptyBody =
-      EMPTIBLE_JSON_ROUTE_RE.test(pathname) &&
+      EMPTIBLE_JSON_ROUTE_RE.test(route) &&
       contentType === undefined &&
       isEmptyBodyRequest(request);
 
@@ -702,7 +792,7 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
       return;
     }
     try {
-      const hwStatuses = await active.hdhrClient.getStatus();
+      const hwStatuses = await readTunerStatus(active);
       const brokerSnapshot = active.broker.getSnapshot();
 
       const hwByTuner = new Map(hwStatuses.map((s) => [s.resource, s]));
@@ -816,7 +906,18 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
       return sendError(reply, 400, "invalid_request", "Invalid watch request payload");
     }
 
-    const { channelId, quality } = parsed.data;
+    const { channelId, quality, replacementLeaseId } = parsed.data;
+    let replacement: { viewerToken: string; leaseId: string } | undefined;
+    if (replacementLeaseId !== undefined) {
+      const token = extractBearerToken(request);
+      if (!token) {
+        return sendError(reply, 401, "unauthorized", "Missing or invalid Bearer token");
+      }
+      if (active.broker.getSession(token)?.leaseId !== replacementLeaseId) {
+        return sendBrokerError(reply, "not_found");
+      }
+      replacement = { viewerToken: token, leaseId: replacementLeaseId };
+    }
     const valid = await validateChannelInCatalog(active, channelId, reply);
     if (!valid) {
       return;
@@ -825,6 +926,7 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
     const result = await active.broker.tune({
       channelId,
       ...(quality !== undefined ? { quality } : {}),
+      ...(replacement ? { replacement } : {}),
     });
     if (!result.ok) {
       return sendBrokerError(reply, result.reason);
@@ -927,6 +1029,7 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
     const result = await active.broker.changeChannel(token, parsed.data.channelId, {
       expectedLeaseId: params.data.leaseId,
       controllerOnly: true,
+      isAbandoned: () => reply.raw.destroyed,
       ...(parsed.data.quality !== undefined ? { quality: parsed.data.quality } : {}),
     });
     if (!result.ok) {
@@ -959,8 +1062,17 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
       return sendError(reply, 400, "invalid_request", "Invalid quality change payload");
     }
 
+    const current = active.broker.getSession(token);
+    if (!current || current.leaseId !== params.data.leaseId) {
+      return sendBrokerError(reply, "not_found");
+    }
+    if (current.role !== "controller") {
+      return sendBrokerError(reply, "forbidden");
+    }
+
     const result = await active.broker.changeQuality(token, parsed.data.quality, {
       expectedLeaseId: params.data.leaseId,
+      isAbandoned: () => reply.raw.destroyed,
     });
     if (!result.ok) {
       return sendBrokerError(reply, result.reason);

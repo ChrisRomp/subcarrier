@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+export const MAX_HDHR_PHYSICAL_TUNERS = 32;
+
 const hdhrBooleanFlagSchema = z
   .union([z.boolean(), z.number().int().min(0).max(1)])
   .nullish()
@@ -18,7 +20,11 @@ export const rawDiscoverSchema = z.object({
   FirmwareVersion: z.string().trim().min(1),
   DeviceID: z.string().trim().min(1),
   DeviceAuth: optionalTrimmedStringSchema,
-  TunerCount: z.coerce.number().int().min(1),
+  TunerCount: z
+    .coerce.number()
+    .min(1)
+    .max(MAX_HDHR_PHYSICAL_TUNERS)
+    .refine(Number.isSafeInteger),
 });
 
 export interface HdhrDeviceInfo {

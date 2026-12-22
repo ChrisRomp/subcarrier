@@ -90,6 +90,7 @@ function createFakeRuntime(overrides?: {
   hdhrStatuses?: HdhrTunerStatus[] | (() => Promise<HdhrTunerStatus[]>);
   driver?: StreamDriver;
   tunerIds?: string[];
+  maxViewers?: number;
   streamStatuses?: Map<string, StreamStatus>;
   getOccupiedTuners?: () => string[];
   defaultChannelFilter?: "favorites" | "all";
@@ -200,6 +201,7 @@ function createFakeRuntime(overrides?: {
     driver,
     idleGraceMs: 5_000,
     heartbeatTimeoutMs: 30_000,
+    ...(overrides?.maxViewers !== undefined ? { maxViewers: overrides.maxViewers } : {}),
     createId: () => `id-${idCounter++}`,
     createToken: () => `secret-token-${idCounter++}`,
   });
@@ -367,6 +369,110 @@ describe("Health routes and unconfigured graceful degradation", () => {
 });
 
 describe("GET /api/channels and GET /api/tuners", () => {
+  it("does not populate broker tuner IDs from an out-of-range catalog count", async () => {
+    const { runtime, broker } = createFakeRuntime({ tunerIds: [] });
+    vi.spyOn(runtime.catalog, "getCatalog").mockResolvedValue({
+      ...runtime.catalog.getSnapshot(), device: { ...SAMPLE_DEVICE, tunerCount: 33 },
+    });
+    const candidate = createApp({ runtime });
+    try {
+      expect((await candidate.inject({ url: "/api/channels" })).statusCode).toBe(200);
+      expect(broker.getSnapshot().tunerIds).toEqual([]);
+    } finally {
+      await candidate.close();
+    }
+  });
+
+  it("shares one hardware status refresh between ordinary GET and HEAD pollers", async () => {
+    let finish!: (value: HdhrTunerStatus[]) => void;
+    const reading = new Promise<HdhrTunerStatus[]>((resolve) => { finish = resolve; });
+    const status = vi.fn(() => reading);
+    const { runtime } = createFakeRuntime({ hdhrStatuses: status });
+    const candidate = createApp({ runtime });
+    try {
+      const responses = Promise.all([
+        candidate.inject({ method: "GET", url: "/api/tuners" }),
+        candidate.inject({ method: "HEAD", url: "/api/tuners" }),
+      ]);
+      await vi.waitFor(() => expect(status).toHaveBeenCalled());
+      finish([]);
+      expect((await responses).map((response) => response.statusCode)).toEqual([200, 200]);
+      expect((await candidate.inject({ url: "/api/tuners" })).statusCode).toBe(200);
+      expect(status).toHaveBeenCalledTimes(1);
+    } finally {
+      await candidate.close();
+    }
+  });
+
+  it("does not poll the hardware for a cross-site tuner status read", async () => {
+    const status = vi.fn(async () => []);
+    const { runtime } = createFakeRuntime({ hdhrStatuses: status });
+    const candidate = createApp({ runtime });
+    try {
+      const result = await candidate.inject({ url: "/api/tuners", headers: { "sec-fetch-site": "cross-site" } });
+      expect(result.statusCode).toBe(403);
+      expect(status).not.toHaveBeenCalled();
+    } finally {
+      await candidate.close();
+    }
+  });
+
+  it("reuses tuner status failures for one second, then recovers and expires successful refreshes", async () => {
+    let now = 10_000;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+    const status = vi.fn<() => Promise<HdhrTunerStatus[]>>();
+    status
+      .mockRejectedValueOnce(new Error("first status refresh failed"))
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([
+        {
+          resource: "tuner0",
+          busy: true,
+          channelNumber: "2.1",
+          channelName: "WGBH-HD",
+          signalStrengthPercent: 95,
+          signalQualityPercent: 100,
+          symbolQualityPercent: 100,
+        },
+      ]);
+    const { runtime } = createFakeRuntime({ hdhrStatuses: status });
+    const candidate = createApp({ runtime });
+    try {
+      const initialFailure = await candidate.inject({ method: "GET", url: "/api/tuners" });
+      expect(initialFailure.statusCode).toBe(503);
+      expect(status).toHaveBeenCalledTimes(1);
+
+      now += 999;
+      const cachedFailure = await candidate.inject({ method: "HEAD", url: "/api/tuners" });
+      expect(cachedFailure.statusCode).toBe(503);
+      expect(status).toHaveBeenCalledTimes(1);
+
+      now += 1;
+      const recovered = await candidate.inject({ method: "GET", url: "/api/tuners" });
+      expect(recovered.statusCode).toBe(200);
+      expect(recovered.json().tuners[0]).toMatchObject({ tunerId: "tuner0", state: "idle" });
+      expect(status).toHaveBeenCalledTimes(2);
+
+      now += 999;
+      const cachedSuccess = await candidate.inject({ method: "HEAD", url: "/api/tuners" });
+      expect(cachedSuccess.statusCode).toBe(200);
+      expect(status).toHaveBeenCalledTimes(2);
+
+      now += 1;
+      const refreshed = await candidate.inject({ method: "GET", url: "/api/tuners" });
+      expect(refreshed.statusCode).toBe(200);
+      expect(refreshed.json().tuners[0]).toMatchObject({
+        tunerId: "tuner0",
+        state: "external",
+        channelId: "2.1",
+        channelName: "WGBH-HD",
+      });
+      expect(status).toHaveBeenCalledTimes(3);
+    } finally {
+      clock.mockRestore();
+      await candidate.close();
+    }
+  });
   let app: ReturnType<typeof createApp> | undefined;
 
   afterEach(async () => {
@@ -588,6 +694,31 @@ describe("Watch session lifecycle routes (watch, heartbeat, leave)", () => {
   afterEach(async () => {
     await app?.close();
     app = undefined;
+  });
+
+  it("reserves the final viewer slot for an authenticated replacement without leaving the original session", async () => {
+    const { runtime, broker } = createFakeRuntime({ maxViewers: 3 });
+    app = createApp({ runtime });
+    const watch = (channelId: string, replacementLeaseId?: string, token?: string) => app!.inject({
+      method: "POST",
+      url: "/api/watch",
+      headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
+      payload: { channelId, ...(replacementLeaseId ? { replacementLeaseId } : {}) },
+    });
+    expect((await watch("2.1")).statusCode).toBe(200);
+    const followerResponse = await watch("2.1");
+    expect(followerResponse.statusCode).toBe(200);
+    const follower = followerResponse.json();
+    expect(follower.role).toBe("follower");
+    expect((await watch("4.1")).statusCode).toBe(429);
+    expect((await watch("4.1", follower.leaseId)).statusCode).toBe(401);
+    expect((await watch("4.1", "previous-lease", follower.token)).statusCode).toBe(404);
+    const switched = await watch("4.1", follower.leaseId, follower.token);
+    expect(switched.statusCode).toBe(200);
+    expect(switched.json()).toMatchObject({ channelId: "4.1", role: "controller" });
+    expect(broker.getSession(follower.token)?.leaseId).toBe(follower.leaseId);
+    expect((await watch("4.1", follower.leaseId, follower.token)).statusCode).toBe(429);
+    expect(broker.getSnapshot().leases.flatMap((lease) => lease.viewerIds)).toHaveLength(3);
   });
 
   it("starts a watch session on POST /api/watch, returns token and hlsUrl without viewerId, and joins second tab as follower", async () => {
@@ -1180,9 +1311,25 @@ describe("CSRF, Origin/Host same-origin, JSON content-type, and reverse proxy tr
     expect(res.statusCode).toBe(415);
   });
 
+  it("only serves configured DNS names, localhost, or a literal IP", async () => {
+    app = createApp({ allowedHosts: "screen.home.test" });
+    for (const host of ["screen.home.test:8080", "localhost:8080", "192.168.10.20:8080", "[fd00::1]:8080"]) {
+      expect((await app.inject({ url: "/api/health", headers: { host } })).statusCode).toBe(200);
+    }
+    const other = await app.inject({ url: "/api/health", headers: { host: "other.home.test" } });
+    expect(other.statusCode).toBe(403);
+    expect(other.json()).toMatchObject({ error: { code: "host_not_allowed" } });
+  });
+
+  it("rejects malformed or wildcard hostname configuration", () => {
+    for (const allowedHosts of ["*.home.test", "https://screen.home.test", "screen.home.test:8080", "screen.home.test,,other.home.test"]) {
+      expect(() => createApp({ allowedHosts })).toThrow(/ALLOWED_HOSTS/);
+    }
+  });
+
   it("rejects cross-origin Origin or Sec-Fetch-Site: cross-site with 403", async () => {
     const { runtime } = createFakeRuntime();
-    app = createApp({ runtime });
+    app = createApp({ runtime, allowedHosts: "subcarrier.tail1234.ts.net" });
 
     const badOrigin = await app.inject({
       method: "POST",
@@ -1213,7 +1360,7 @@ describe("CSRF, Origin/Host same-origin, JSON content-type, and reverse proxy tr
 
   it("allows same-origin Tailscale MagicDNS Origin/Host headers with matching scheme", async () => {
     const { runtime } = createFakeRuntime();
-    app = createApp({ runtime, trustProxy: "loopback" });
+    app = createApp({ runtime, trustProxy: "loopback", allowedHosts: "subcarrier.tail1234.ts.net" });
 
     const okHttps = await app.inject({
       method: "POST",
@@ -1246,7 +1393,7 @@ describe("CSRF, Origin/Host same-origin, JSON content-type, and reverse proxy tr
 
   it("rejects scheme mismatch between Origin and request protocol with 403", async () => {
     const { runtime } = createFakeRuntime();
-    app = createApp({ runtime, trustProxy: "loopback" });
+    app = createApp({ runtime, trustProxy: "loopback", allowedHosts: "subcarrier.tail1234.ts.net" });
 
     // Direct HTTP request with https:// Origin -> scheme mismatch -> 403
     const httpWithHttpsOrigin = await app.inject({
@@ -1302,7 +1449,7 @@ describe("CSRF, Origin/Host same-origin, JSON content-type, and reverse proxy tr
 
     // Scoped trustProxy: "loopback" must reject spoofed XFH/XFP from a non-loopback peer
     const { runtime: rtScoped } = createFakeRuntime();
-    app = createApp({ runtime: rtScoped, trustProxy: "loopback" });
+    app = createApp({ runtime: rtScoped, trustProxy: "loopback", allowedHosts: "subcarrier.tail1234.ts.net" });
 
     const spoofedFromUntrustedPeer = await app.inject({
       method: "POST",
@@ -1357,7 +1504,7 @@ describe("CSRF, Origin/Host same-origin, JSON content-type, and reverse proxy tr
     // Docker Compose + host-loopback Tailscale Serve default: "loopback,uniquelocal"
     // trusts loopback and RFC1918/ULA bridge peers while rejecting non-private peers
     const { runtime: rtBridge } = createFakeRuntime();
-    app = createApp({ runtime: rtBridge, trustProxy: "loopback,uniquelocal" });
+    app = createApp({ runtime: rtBridge, trustProxy: "loopback,uniquelocal", allowedHosts: "subcarrier.tail1234.ts.net" });
 
     const acceptedFromDockerBridge = await app.inject({
       method: "POST",
@@ -1410,7 +1557,7 @@ describe("CSRF, Origin/Host same-origin, JSON content-type, and reverse proxy tr
 
     // Unscoped trustProxy: true accepts forwarded host + proto
     const { runtime: rtTrue } = createFakeRuntime();
-    app = createApp({ runtime: rtTrue, trustProxy: true });
+    app = createApp({ runtime: rtTrue, trustProxy: true, allowedHosts: "subcarrier.tail1234.ts.net" });
 
     const acceptedWithTrustTrue = await app.inject({
       method: "POST",

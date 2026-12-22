@@ -17,7 +17,10 @@ import {
 
 export { DEFAULT_HLS_VARIANT, HLS_VARIANTS };
 
-export const DEFAULT_HLS_OUTPUT_ROOT = "/tmp/subcarrier/hls";
+// macOS exposes /tmp as a symlink; use the actual path for ancestry checks.
+export const DEFAULT_HLS_OUTPUT_ROOT = process.platform === "darwin"
+  ? "/private/tmp/subcarrier-hls"
+  : "/tmp/subcarrier-hls";
 
 const EXPLICIT_TUNER_RE = /^tuner[0-9]+$/;
 const CHANNEL_RE = /^[0-9]+(?:\.[0-9]+)?$/;

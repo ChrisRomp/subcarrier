@@ -13,6 +13,7 @@ import {
   type LeaseMutationOptions,
   type LeaveResult,
   type StreamDriver,
+  type StreamMutationOptions,
   type TunerBrokerOptions,
   type TuneRequest,
   type TuneResult,
@@ -24,7 +25,13 @@ const DEFAULT_IDLE_GRACE_MS = 5_000;
 const MIN_STOP_RETRY_MS = 1_000;
 const MAX_STOP_RETRY_MS = 30_000;
 const DEFAULT_HEARTBEAT_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_VIEWERS = 64;
+const DEFAULT_MAX_PENDING_MUTATIONS = 16;
 const CHANNEL_ID_PATTERN = /^\d+(?:\.\d+)?$/;
+
+function positiveLimit(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
 
 function normalizeChannelId(raw: string): string | undefined {
   if (typeof raw !== "string") {
@@ -69,6 +76,8 @@ export class TunerBroker {
   private readonly idleGraceMs: number;
   private readonly stopRetryMs: number;
   private readonly heartbeatTimeoutMs: number;
+  private readonly maxViewers: number;
+  private readonly maxPendingMutations: number;
   private readonly getExternalOccupiedTuners?: TunerBrokerOptions["getExternalOccupiedTuners"];
   private readonly onError?: TunerBrokerOptions["onError"];
   private externalOccupiedTuners = new Set<string>();
@@ -79,8 +88,11 @@ export class TunerBroker {
   private readonly viewersByToken = new Map<string, InternalViewer>();
   private readonly viewersById = new Map<string, InternalViewer>();
   private expiryTimerHandle: unknown;
+  private queuedSweeps = 0;
   private disposed = false;
   private mutationQueue: Promise<void> = Promise.resolve();
+  private pendingMutations = 0;
+  private readonly pendingQualityTokens = new Set<string>();
 
   constructor(options: TunerBrokerOptions) {
     this.tunerIds = [...new Set(options.tunerIds)];
@@ -97,6 +109,11 @@ export class TunerBroker {
         ? rawStopRetryMs
         : MIN_STOP_RETRY_MS;
     this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? DEFAULT_HEARTBEAT_TIMEOUT_MS;
+    this.maxViewers = positiveLimit(options.maxViewers, DEFAULT_MAX_VIEWERS);
+    this.maxPendingMutations = positiveLimit(
+      options.maxPendingMutations,
+      DEFAULT_MAX_PENDING_MUTATIONS,
+    );
     this.getExternalOccupiedTuners = options.getExternalOccupiedTuners;
     this.onError = options.onError;
     this.createId = options.createId ?? (() => randomUUID());
@@ -121,8 +138,18 @@ export class TunerBroker {
     }
     const quality: HlsVariant = request.quality ?? DEFAULT_HLS_VARIANT;
 
-    return this.enqueue(async () => {
+    return this.enqueuePublic<TuneResult>(async () => {
       this.pruneExpiredViewers();
+      const replacement = request.replacement;
+      if (replacement && this.viewersByToken.get(replacement.viewerToken)?.leaseId !== replacement.leaseId) {
+        return { ok: false, reason: "not_found" };
+      }
+      // A replacement may briefly overlap the original viewer until the player
+      // commits the new session. Keep one slot free for this without exceeding the cap.
+      const limit = replacement ? this.maxViewers : Math.max(1, this.maxViewers - 1);
+      if (this.viewersByToken.size >= limit) {
+        return { ok: false, reason: "viewer_limit" };
+      }
       const existing = this.findLeaseByChannel(channelId);
       if (existing) {
         const now = this.clock.now();
@@ -223,7 +250,8 @@ export class TunerBroker {
     if (options?.quality !== undefined && !isHlsVariant(options.quality)) {
       return Promise.resolve({ ok: false, reason: "invalid" });
     }
-    return this.enqueue(async () => {
+    return this.enqueuePublic<ChangeChannelResult>(async () => {
+      if (options?.isAbandoned?.()) return { ok: false, reason: "cancelled" };
       this.pruneExpiredViewers();
       const viewer = this.viewersByToken.get(viewerToken);
       if (!viewer) {
@@ -368,11 +396,11 @@ export class TunerBroker {
         ok: true,
         session: this.toViewerSession(lease, viewer, "controller"),
       };
-    });
+    }, options?.quality !== undefined ? viewerToken : undefined);
   }
 
   leave(viewerToken: string, options?: LeaseMutationOptions): Promise<LeaveResult> {
-    return this.enqueue(async () => {
+    return this.enqueuePublic<LeaveResult>(async () => {
       this.pruneExpiredViewers();
       const viewer = this.viewersByToken.get(viewerToken);
       if (!viewer) {
@@ -422,7 +450,9 @@ export class TunerBroker {
   }
 
   sweepExpiredViewers(): Promise<void> {
+    this.queuedSweeps += 1;
     return this.enqueue(async () => {
+      this.queuedSweeps -= 1;
       this.pruneExpiredViewers();
     });
   }
@@ -456,12 +486,13 @@ export class TunerBroker {
   changeQuality(
     viewerToken: string,
     quality: HlsVariant,
-    options?: LeaseMutationOptions,
+    options?: StreamMutationOptions,
   ): Promise<ChangeQualityResult> {
     if (!isHlsVariant(quality)) {
       return Promise.resolve({ ok: false, reason: "invalid" });
     }
-    return this.enqueue(async () => {
+    return this.enqueuePublic<ChangeQualityResult>(async () => {
+      if (options?.isAbandoned?.()) return { ok: false, reason: "cancelled" };
       this.pruneExpiredViewers();
       const viewer = this.viewersByToken.get(viewerToken);
       if (!viewer) {
@@ -525,7 +556,7 @@ export class TunerBroker {
         ok: true,
         session: this.toViewerSession(lease, viewer, "controller"),
       };
-    });
+    }, viewerToken);
   }
 
   getSession(viewerToken: string): ViewerSession | undefined {
@@ -574,6 +605,29 @@ export class TunerBroker {
     for (const lease of this.leases.values()) {
       this.cancelGraceStop(lease);
     }
+  }
+
+  // Reserve before chaining any work. Internal sweeps and stream cleanup use enqueue directly.
+  private enqueuePublic<T>(
+    task: () => Promise<T>,
+    qualityViewerToken?: string,
+  ): Promise<T | { ok: false; reason: "overloaded" }> {
+    if (
+      this.pendingMutations >= this.maxPendingMutations ||
+      (qualityViewerToken !== undefined && this.pendingQualityTokens.has(qualityViewerToken))
+    ) {
+      return Promise.resolve({ ok: false, reason: "overloaded" });
+    }
+    this.pendingMutations += 1;
+    if (qualityViewerToken !== undefined) {
+      this.pendingQualityTokens.add(qualityViewerToken);
+    }
+    return this.enqueue(task).finally(() => {
+      this.pendingMutations -= 1;
+      if (qualityViewerToken !== undefined) {
+        this.pendingQualityTokens.delete(qualityViewerToken);
+      }
+    });
   }
 
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
@@ -635,6 +689,10 @@ export class TunerBroker {
     if (this.expiryTimerHandle !== undefined) {
       this.clock.clearTimeout(this.expiryTimerHandle);
       this.expiryTimerHandle = undefined;
+    }
+    // A queued sweep will check current deadlines and rearm the timer when it runs.
+    if (this.queuedSweeps > 0) {
+      return;
     }
     let earliestDeadline: number | undefined;
     for (const viewer of this.viewersByToken.values()) {

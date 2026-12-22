@@ -169,7 +169,8 @@ export interface Clock {
 }
 
 export interface FsHelpers {
-  mkdir(dirPath: string, options: { recursive: true; mode?: number }): Promise<void>;
+  lstat(dirPath: string): Promise<{ uid: number; mode: number; isDirectory(): boolean }>;
+  mkdir(dirPath: string, options: { recursive: false; mode: number }): Promise<void>;
   readFile(filePath: string, encoding: "utf8"): Promise<string>;
   stat(filePath: string): Promise<{ size: number; isFile(): boolean }>;
   rm(targetPath: string, options: { recursive: true; force: true }): Promise<void>;
