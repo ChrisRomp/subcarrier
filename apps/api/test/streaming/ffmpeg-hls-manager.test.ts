@@ -1,7 +1,10 @@
 import { EventEmitter } from "node:events";
+import { writeFileSync } from "node:fs";
+import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rm, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   DEFAULT_HLS_OUTPUT_ROOT,
   FfmpegHlsManager,
@@ -10,6 +13,7 @@ import {
   StreamStopError,
   TranscodeUnavailableError,
   buildFfmpegHlsArgs,
+  createGenerationId,
   type ChildProcessLike,
   type Clock,
   type FsHelpers,
@@ -98,7 +102,7 @@ class FakeClock implements Clock {
   }
 }
 
-async function flushMicrotasks(rounds = 8): Promise<void> {
+async function flushMicrotasks(rounds = 32): Promise<void> {
   for (let i = 0; i < rounds; i += 1) {
     await Promise.resolve();
   }
@@ -167,6 +171,14 @@ class MemoryFs implements FsHelpers {
   readonly dirs = new Set<string>();
   readonly files = new Map<string, string>();
   readonly removed: string[] = [];
+
+  async lstat(dirPath: string) {
+    return {
+      uid: process.geteuid!(),
+      mode: dirPath === "/tmp" ? 0o1777 : 0o700,
+      isDirectory: () => true,
+    };
+  }
 
   async mkdir(dirPath: string): Promise<void> {
     this.dirs.add(path.resolve(dirPath));
@@ -285,7 +297,160 @@ function createHarness(overrides?: {
   return { clock, fs, spawnCalls, logs, manager };
 }
 
+describe("HLS output directories", () => {
+  const request = { leaseId: "lease-1", tunerId: "tuner0", channel: "2.1" };
+  let base: string;
+  let root: string;
+  let manager: FfmpegHlsManager;
+  const spawn = vi.fn((_command: string, args: readonly string[]) => {
+    const dir = path.dirname(path.dirname(args.at(-1)!));
+    writeFileSync(path.join(dir, "master.m3u8"), VALID_MASTER);
+    writeFileSync(path.join(dir, "720p/index.m3u8"), VALID_VARIANT);
+    writeFileSync(path.join(dir, "720p/seg_00000.ts"), "mpegts-data");
+    return new FakeChildProcess(4100);
+  });
+
+  beforeEach(async () => {
+    base = await mkdtemp(path.join(await realpath(tmpdir()), "subcarrier-hls-"));
+    root = path.join(base, "service", "hls");
+    spawn.mockClear();
+    manager = new FfmpegHlsManager({
+      tunerBaseUrl: "http://tuner.test",
+      hlsOutputRoot: root,
+      clock: new FakeClock(0),
+      randomHex: () => "fixture",
+      spawn,
+    });
+  });
+
+  afterEach(async () => {
+    await manager.shutdown();
+    await rm(base, { recursive: true, force: true });
+  });
+
+  it("creates private output under a sticky parent and cleans only the ready generation", async () => {
+    await chmod(base, 0o1777);
+    const status = await manager.start(request);
+    expect(status.state).toBe("running");
+    expect(status.generationDir).toBe(path.join(root, status.generationId));
+    const { generationDir } = status;
+    for (const dir of [path.dirname(root), root, generationDir, path.join(generationDir, "720p")]) {
+      const info = await lstat(dir);
+      expect(info.isDirectory()).toBe(true);
+      expect(info.uid).toBe(process.geteuid!());
+      expect(info.mode & 0o777).toBe(0o700);
+    }
+    await manager.shutdown();
+    expect(await readdir(root)).toEqual([]);
+  });
+
+  it("shares a new private root across simultaneous starts without sharing generations", async () => {
+    const [first, second] = await Promise.all([
+      manager.start(request),
+      manager.start({ ...request, leaseId: "lease-2", tunerId: "tuner1" }),
+    ]);
+    expect(first.generationId).not.toBe(second.generationId);
+    expect((await readdir(root)).sort()).toEqual([first.generationId, second.generationId].sort());
+    await manager.shutdown();
+    expect(await readdir(root)).toEqual([]);
+  });
+
+  it("does not recreate missing output during cleanup", async () => {
+    await manager.start(request);
+    await rm(root, { recursive: true });
+    await manager.shutdown();
+    expect(await readdir(path.dirname(root))).toEqual([]);
+  });
+
+  it("never adopts or removes an existing generation on a name collision", async () => {
+    const id = createGenerationId({ nowMs: 0, sequence: 1, randomHex: "fixture" });
+    const dir = path.join(root, id);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await expect(manager.start(request)).rejects.toMatchObject({ code: "EEXIST" });
+    expect(spawn).not.toHaveBeenCalled();
+    await manager.shutdown();
+    expect(await readdir(dir)).toEqual([]);
+  });
+
+  it.each(["ancestor", "root"])("rechecks the %s before allocation and shutdown cleanup", async (part) => {
+    const first = await manager.start(request);
+    await chmod(part === "root" ? root : base, 0o770);
+    await expect(manager.start({ ...request, leaseId: "lease-2", tunerId: "tuner1" }))
+      .rejects.toThrow(/unsafe HLS output/i);
+    expect(spawn).toHaveBeenCalledTimes(1);
+    await manager.shutdown();
+    expect(await readdir(root)).toEqual([first.generationId]);
+    expect(manager.getOccupiedTuners()).toEqual([]);
+  });
+
+  it("skips unsafe retired output but still removes the active generation at shutdown", async () => {
+    const first = await manager.start(request);
+    const next = await manager.retune({ ...request, channel: "4.1" });
+    expect(manager.status(request.leaseId, first.generationId)).not.toBeNull();
+    expect(manager.status(request.leaseId)?.generationId).toBe(next.generationId);
+    await chmod(first.generationDir, 0o750);
+    await manager.shutdown();
+    expect(manager.status(request.leaseId, first.generationId)).toBeNull();
+    expect(await readdir(root)).toEqual([first.generationId]);
+  });
+
+  it("refuses a writable non-sticky ancestor before creating any descendants", async () => {
+    await chmod(base, 0o770);
+    await expect(manager.start(request)).rejects.toThrow(/unsafe HLS output/i);
+    expect(spawn).not.toHaveBeenCalled();
+    expect(await readdir(base)).toEqual([]);
+  });
+
+  it("rejects a non-private mounted root without changing its permissions", async () => {
+    await mkdir(root, { recursive: true });
+    await chmod(root, 0o750);
+    await expect(manager.start(request)).rejects.toThrow(/unsafe HLS output/i);
+    expect(spawn).not.toHaveBeenCalled();
+    expect((await lstat(root)).mode & 0o777).toBe(0o750);
+    expect(await readdir(root)).toEqual([]);
+  });
+
+  it.each(["parent", "root"])("requires a real directory rather than a linked %s", async (part) => {
+    const storage = path.join(base, "storage");
+    await mkdir(storage, { mode: 0o700 });
+    if (part === "root") await mkdir(path.dirname(root));
+    await symlink(storage, part === "root" ? root : path.dirname(root), "dir");
+    await expect(manager.start(request)).rejects.toThrow(/unsafe HLS output/i);
+    expect(spawn).not.toHaveBeenCalled();
+    expect(await readdir(storage)).toEqual([]);
+  });
+});
+
 describe("FfmpegHlsManager", () => {
+  it("rolls back only the newly allocated generation if variant creation fails", async () => {
+    const { manager, fs, spawnCalls } = createHarness();
+    const mkdir = fs.mkdir.bind(fs);
+    fs.mkdir = async (dir) => {
+      if (dir.endsWith("/720p")) throw new Error("variant unavailable");
+      return mkdir(dir);
+    };
+    await expect(manager.start({ leaseId: "lease-1", tunerId: "tuner0", channel: "2.1" }))
+      .rejects.toThrow("variant unavailable");
+    expect(spawnCalls).toHaveLength(0);
+    expect(fs.removed).toHaveLength(1);
+    expect(path.dirname(fs.removed[0])).toBe(DEFAULT_HLS_OUTPUT_ROOT);
+    expect(fs.dirs.size).toBe(0);
+  });
+
+  it.each([path.dirname(DEFAULT_HLS_OUTPUT_ROOT), DEFAULT_HLS_OUTPUT_ROOT])(
+    "rejects foreign ownership of %s even with owner-only permissions",
+    async (foreign) => {
+      const { manager, fs, spawnCalls } = createHarness();
+      const local = await fs.lstat(foreign);
+      fs.lstat = async (dir) => dir === foreign ? { ...local, uid: local.uid + 1 } : local;
+      await expect(manager.start({ leaseId: "lease-1", tunerId: "tuner0", channel: "2.1" }))
+        .rejects.toThrow(/unsafe HLS output/i);
+      expect(spawnCalls).toHaveLength(0);
+      expect(fs.dirs.size).toBe(0);
+      expect(fs.removed).toEqual([]);
+    },
+  );
+
   it("spawns ffmpeg with exact verified args and no shell, and resolves only when master + variants + first segments exist", async () => {
     const { clock, fs, spawnCalls, logs, manager } = createHarness();
 

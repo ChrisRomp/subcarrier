@@ -51,6 +51,7 @@ FAVORITE_CHANNELS=2.1,4.1,7.1
 DEFAULT_CHANNEL_FILTER=favorites
 SUBCARRIER_HOST_BIND=127.0.0.1
 SUBCARRIER_HOST_PORT=8080
+ALLOWED_HOSTS=
 TRUST_PROXY=loopback,uniquelocal
 TRUST_PROXY_HOPS=1
 TRUST_PROXY_SECRET=
@@ -61,6 +62,7 @@ TRUST_PROXY_SECRET=
 - `FAVORITE_CHANNELS`: optional; default empty. The app automatically imports favorites marked in the HDHomeRun lineup (`Favorite: 1`). This setting adds other channel numbers to that favorite set. The UI sorts favorites numerically; this variable does not establish custom ordering.
 - `DEFAULT_CHANNEL_FILTER`: optional; default `favorites`. Controls which channel list filter tab is selected when opening the web UI (`favorites` or `all`).
 - `SUBCARRIER_HOST_BIND` / `SUBCARRIER_HOST_PORT`: optional Compose-only values; defaults `127.0.0.1` / `8080`.
+- `ALLOWED_HOSTS`: defaults to empty, allowing `localhost` and literal IP addresses. **Before upgrading a deployment accessed by DNS name**, set this to every hostname clients use (e.g. `ALLOWED_HOSTS=tv.home.example,tv`). Use exact names, without schemes, ports, wildcards, or a trailing dot. Configure a reverse proxy to validate its public hostnames and preserve the original host and scheme, either directly or via forwarding headers it rebuilds. This is not authentication.
 - `TRUST_PROXY`: optional; app-process default `false`, Compose default `loopback,uniquelocal`. Set it only to the reverse-proxy peers/CIDRs that may supply forwarded host/protocol headers. The safe default trusts forwarded identity only at the immediate socket peer. Keep the host port on loopback unless a firewall or reverse proxy isolates direct backend access; a process that reaches the backend directly must not be able to impersonate the proxy.
 - `TRUST_PROXY_HOPS`: optional; default `1`, maximum `5`. Use `1` for a direct single proxy. A value greater than `1` requires `TRUST_PROXY` to contain at least that many explicit proxy IP addresses (not aliases or CIDRs), ordered from the backend's immediate peer outward, and requires `TRUST_PROXY_SECRET`.
 - `TRUST_PROXY_SECRET`: optional; default empty. When set, the edge proxy must discard any client-supplied `X-Subcarrier-Proxy-Secret`, `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Proto`, then rebuild the forwarding headers and set `X-Subcarrier-Proxy-Secret` to this at-least-16-character secret. A matching secret allows the HLS limiter to key by the trust-scoped client address; without it, HLS quota keys use the immediate peer address so rotating forwarded headers cannot bypass the quota (but clients behind one proxy share that peer bucket).
@@ -75,7 +77,7 @@ The other runtime settings are optional and normally keep their defaults:
 | `HDHR_REQUEST_TIMEOUT_MS` | `5000` | HDHomeRun/guide HTTP timeout. |
 | `STREAM_OPEN_TIMEOUT_MS` | `15000` | Maximum wait for a new FFmpeg HLS generation to become ready. |
 | `GUIDE_REFRESH_INTERVAL_MS` | `900000` | Normal guide refresh interval (15 minutes). |
-| `HLS_ROOT` | `/tmp/subcarrier/hls` | Disposable generated-playlist root. |
+| `HLS_ROOT` | `/tmp/subcarrier-hls` (`/private/tmp/subcarrier-hls` on macOS) | Disposable generated-playlist root. If you set a custom path, use a service-owned `0700` directory (or let Subcarrier create it), with trusted ancestors and no symlinks. Do not mount this directory for access by other users. |
 | `STREAM_HEARTBEAT_INTERVAL_MS` | `15000` | Browser viewer heartbeat interval. |
 | `STREAM_IDLE_TIMEOUT_MS` | `30000` | Viewer expiry; must exceed `STREAM_HEARTBEAT_INTERVAL_MS` by at least `13000` ms. |
 | `STREAM_IDLE_GRACE_MS` | `5000` | Delay before the last viewer's idle tuner is released. |
@@ -139,7 +141,7 @@ docker compose exec subcarrier vainfo --display drm --device /dev/dri/renderD128
 docker compose up -d --build
 ```
 
-With the default host binding, open `http://localhost:8080/` on the Docker host or expose that loopback service through the reverse-proxy/network layer of your choice. Remote users can use a normal hostname:
+With the default host binding, open `http://localhost:8080/` on the Docker host or expose that loopback service through the reverse-proxy/network layer of your choice. To use a DNS name, include it in `ALLOWED_HOSTS`:
 
 ```text
 http://<hostname>:8080/

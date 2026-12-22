@@ -87,6 +87,10 @@ export interface TunerBrokerOptions {
   readonly idleGraceMs?: number;
   readonly stopRetryMs?: number;
   readonly heartbeatTimeoutMs?: number;
+  /** Maximum live viewers including one slot reserved for replacement (default 64). */
+  readonly maxViewers?: number;
+  /** Running plus queued public mutations (default 16); excludes heartbeat and cleanup. */
+  readonly maxPendingMutations?: number;
   readonly getExternalOccupiedTuners?: () =>
     | ReadonlySet<string>
     | readonly string[]
@@ -99,13 +103,19 @@ export interface TunerBrokerOptions {
 export interface TuneRequest {
   readonly channelId: string;
   readonly quality?: HlsVariant;
+  readonly replacement?: { readonly viewerToken: string; readonly leaseId: string };
 }
 
 export interface LeaseMutationOptions {
   readonly expectedLeaseId?: string;
 }
 
-export interface ChangeChannelOptions extends LeaseMutationOptions {
+export interface StreamMutationOptions extends LeaseMutationOptions {
+  /** Skip a change still waiting for the broker; never interrupt an active retune. */
+  readonly isAbandoned?: () => boolean;
+}
+
+export interface ChangeChannelOptions extends StreamMutationOptions {
   readonly controllerOnly?: boolean;
   readonly quality?: HlsVariant;
 }
@@ -125,14 +135,29 @@ export type TuneResult =
   | { readonly ok: true; readonly session: ViewerSession }
   | {
       readonly ok: false;
-      readonly reason: "busy" | "invalid" | "unavailable" | "stream_error" | "transcode_unavailable";
+      readonly reason:
+        | "overloaded"
+        | "viewer_limit"
+        | "not_found"
+        | "busy"
+        | "invalid"
+        | "unavailable"
+        | "stream_error"
+        | "transcode_unavailable";
     };
 
 export type ChangeQualityResult =
   | { readonly ok: true; readonly session: ViewerSession }
   | {
       readonly ok: false;
-      readonly reason: "not_found" | "forbidden" | "invalid" | "stream_error" | "transcode_unavailable";
+      readonly reason:
+        | "overloaded"
+        | "cancelled"
+        | "not_found"
+        | "forbidden"
+        | "invalid"
+        | "stream_error"
+        | "transcode_unavailable";
     };
 
 export type ChangeChannelResult =
@@ -140,6 +165,8 @@ export type ChangeChannelResult =
   | {
       readonly ok: false;
       readonly reason:
+        | "overloaded"
+        | "cancelled"
         | "not_found"
         | "forbidden"
         | "busy"
@@ -151,7 +178,7 @@ export type ChangeChannelResult =
 
 export type LeaveResult =
   | { readonly ok: true }
-  | { readonly ok: false; readonly reason: "not_found" };
+  | { readonly ok: false; readonly reason: "not_found" | "overloaded" };
 
 export type HeartbeatResult =
   | { readonly ok: true; readonly session: ViewerSession }

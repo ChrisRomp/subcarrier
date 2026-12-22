@@ -36,7 +36,7 @@ const VALID_VARIANT = [
   "seg_00000.ts",
 ].join("\n");
 
-async function flushMicrotasks(rounds = 10): Promise<void> {
+async function flushMicrotasks(rounds = 32): Promise<void> {
   for (let i = 0; i < rounds; i += 1) {
     await Promise.resolve();
   }
@@ -138,6 +138,10 @@ class MemoryFs implements FsHelpers {
   readonly dirs = new Set<string>();
   readonly files = new Map<string, string>();
   readonly removed: string[] = [];
+
+  async lstat() {
+    return { uid: process.geteuid!(), mode: 0o700, isDirectory: () => true };
+  }
 
   async mkdir(dirPath: string): Promise<void> {
     this.dirs.add(path.resolve(dirPath));

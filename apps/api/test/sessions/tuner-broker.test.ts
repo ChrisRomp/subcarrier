@@ -1,4 +1,5 @@
 import process from "node:process";
+import { setImmediate } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
 import {
   HLS_VARIANTS,
@@ -181,6 +182,48 @@ describe("TunerBroker", () => {
     expect(second.session.viewerToken).not.toBe(first.session.viewerToken);
     expect(driver.startCalls).toHaveLength(1);
 
+    broker.dispose();
+  });
+
+  it("caps viewers across shared and new leases without blocking switches, leave, or expiry", async () => {
+    const clock = new FakeClock();
+    const driver = new FakeStreamDriver();
+    const broker = new TunerBroker({
+      tunerIds: ["tuner0", "tuner1"],
+      driver,
+      clock,
+      maxViewers: 3,
+      heartbeatTimeoutMs: 100,
+    });
+    const controller = await broker.tune({ channelId: "5.1" });
+    const [follower, extra] = await Promise.all([
+      broker.tune({ channelId: "5.1" }),
+      broker.tune({ channelId: "5.1" }),
+    ]);
+    if (!controller.ok || !follower.ok) {
+      throw new Error("expected both viewer slots to be available");
+    }
+    const full = { ok: false, reason: "viewer_limit" };
+    expect(extra).toEqual(full);
+    expect(await broker.tune({ channelId: "7.1" })).toEqual(full);
+    expect(driver.startCalls).toHaveLength(1);
+    expect(broker.getSnapshot().leases[0].viewerIds).toEqual([
+      controller.session.viewerId,
+      follower.session.viewerId,
+    ]);
+
+    const token = follower.session.viewerToken;
+    expect(await broker.changeChannel(token, "7.1")).toMatchObject({
+      ok: true,
+      session: { viewerToken: token, channelId: "7.1" },
+    });
+    expect(await broker.tune({ channelId: "7.1" })).toEqual(full);
+    expect(await broker.leave(token)).toEqual({ ok: true });
+    expect((await broker.tune({ channelId: "5.1" })).ok).toBe(true);
+
+    await clock.advanceBy(100);
+    expect((await broker.tune({ channelId: "5.1" })).ok).toBe(true);
+    expect(broker.getSession(controller.session.viewerToken)).toBeUndefined();
     broker.dispose();
   });
 
@@ -664,6 +707,134 @@ describe("TunerBroker", () => {
     }
     expect(driver.startCalls).toHaveLength(2);
 
+    broker.dispose();
+  });
+
+  it("bounds running and queued public mutations without delaying heartbeat or dropping cleanup", async () => {
+    const clock = new FakeClock();
+    const driver = new FakeStreamDriver();
+    const broker = new TunerBroker({
+      tunerIds: ["tuner0", "tuner1"],
+      driver,
+      clock,
+      maxPendingMutations: 2,
+      heartbeatTimeoutMs: 100,
+    });
+    const first = await broker.tune({ channelId: "5.1" });
+    const other = await broker.tune({ channelId: "7.1" });
+    if (!first.ok || !other.ok) {
+      throw new Error("expected both tunes to succeed");
+    }
+    let releaseRetune!: () => void;
+    driver.onRetune = () =>
+      new Promise<void>((resolve) => {
+        releaseRetune = resolve;
+      });
+    const running = broker.changeQuality(first.session.viewerToken, "360p");
+    await Promise.resolve();
+    expect(driver.retuneCalls).toHaveLength(1);
+    const queued = broker.tune({ channelId: "5.1" });
+    const { viewerToken, leaseId, generation } = other.session;
+    const excess = Promise.all([
+      broker.tune({ channelId: "7.1" }),
+      broker.changeChannel(viewerToken, "9.1"),
+      broker.changeQuality(viewerToken, "540p"),
+      broker.leave(viewerToken),
+    ]);
+    const cleanup = broker.handleStreamExit(leaseId, generation);
+    const full = { ok: false, reason: "overloaded" };
+    expect(await Promise.race([excess, setImmediate("queued")])).toEqual([full, full, full, full]);
+
+    await clock.advanceBy(60);
+    expect((await broker.heartbeat(first.session.viewerToken)).ok).toBe(true);
+    await clock.advanceBy(50);
+    // The other viewer's sweep is already waiting; heartbeat must not schedule another one.
+    expect((await broker.heartbeat(first.session.viewerToken)).ok).toBe(true);
+    expect(clock.pendingCount()).toBe(0);
+    releaseRetune();
+    expect((await running).ok).toBe(true);
+    expect(await queued).toMatchObject({ ok: true, session: { role: "follower", quality: "360p" } });
+    await cleanup;
+    expect(driver.stopCalls).toHaveLength(1);
+    expect(driver.retuneCalls).toHaveLength(1);
+    expect(await broker.leave(first.session.viewerToken)).toEqual({ ok: true });
+    broker.dispose();
+  });
+
+  it("reserves one pending quality change per viewer, including channel quality overrides", async () => {
+    const driver = new FakeStreamDriver();
+    const broker = new TunerBroker({
+      tunerIds: ["tuner0", "tuner1"],
+      driver,
+      clock: new FakeClock(),
+      maxPendingMutations: 4,
+    });
+    const first = await broker.tune({ channelId: "5.1" });
+    const other = await broker.tune({ channelId: "7.1" });
+    if (!first.ok || !other.ok) {
+      throw new Error("expected both tunes to succeed");
+    }
+    const token = first.session.viewerToken;
+    const [change, duplicate, override, independent] = await Promise.all([
+      broker.changeQuality(token, "360p"),
+      broker.changeQuality(token, "540p"),
+      broker.changeChannel(token, "5.1", { quality: "540p" }),
+      broker.changeQuality(other.session.viewerToken, "540p"),
+    ]);
+    expect(change.ok).toBe(true);
+    expect(duplicate).toEqual({ ok: false, reason: "overloaded" });
+    expect(override).toEqual({ ok: false, reason: "overloaded" });
+    expect(independent.ok).toBe(true);
+    expect(driver.retuneCalls).toHaveLength(2);
+    expect((await broker.changeQuality(token, "540p")).ok).toBe(true);
+    broker.dispose();
+  });
+
+  it("skips a queued quality change when the viewer no longer awaits it", async () => {
+    const driver = new FakeStreamDriver();
+    const broker = new TunerBroker({ tunerIds: ["tuner0", "tuner1"], driver, clock: new FakeClock() });
+    const first = await broker.tune({ channelId: "5.1" });
+    const other = await broker.tune({ channelId: "7.1" });
+    if (!first.ok || !other.ok) throw new Error("expected both tunes to succeed");
+    let release!: () => void;
+    driver.onRetune = () => new Promise<void>((resolve) => { release = resolve; });
+    const running = broker.changeQuality(first.session.viewerToken, "360p");
+    await Promise.resolve();
+    const state = { abandoned: false };
+    const queued = broker.changeQuality(other.session.viewerToken, "540p", {
+      isAbandoned: () => state.abandoned,
+    });
+    state.abandoned = true;
+    driver.onRetune = undefined;
+    release();
+    expect((await running).ok).toBe(true);
+    expect(await queued).toEqual({ ok: false, reason: "cancelled" });
+    expect(driver.retuneCalls).toHaveLength(1);
+    broker.dispose();
+  });
+
+  it("releases both admission slots after a rejected mutation or a driver failure", async () => {
+    const clock = new FakeClock();
+    const driver = new FakeStreamDriver();
+    const broker = new TunerBroker({ tunerIds: ["tuner0"], driver, clock, maxPendingMutations: 1 });
+    const result = await broker.tune({ channelId: "5.1" });
+    if (!result.ok) {
+      throw new Error("expected tune to succeed");
+    }
+    const token = result.session.viewerToken;
+    const now = clock.now;
+    clock.now = () => {
+      throw new Error("clock unavailable");
+    };
+    await expect(broker.changeQuality(token, "360p")).rejects.toThrow("clock unavailable");
+    clock.now = now;
+
+    driver.onRetune = () => {
+      throw new Error("retune failed");
+    };
+    expect(await broker.changeQuality(token, "360p")).toEqual({ ok: false, reason: "stream_error" });
+    expect(await broker.changeQuality(token, "360p")).toEqual({ ok: false, reason: "not_found" });
+    expect((await broker.tune({ channelId: "5.1" })).ok).toBe(true);
     broker.dispose();
   });
 

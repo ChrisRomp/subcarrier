@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { HDHR_TRANSCODE_PROFILES, type HdhrTranscodeProfile } from "./sessions/types.js";
+import { DEFAULT_HLS_OUTPUT_ROOT } from "./streaming/ffmpeg-command.js";
 import {
   DEFAULT_TRANSCODE_HW_DEVICE,
   TRANSCODE_HW_ACCEL_MODES,
@@ -139,7 +140,7 @@ const appConfigSchema = serverConfigSchema
     GUIDE_REFRESH_INTERVAL_MS: z.coerce.number().int().min(10_000).default(900_000),
     FAVORITE_CHANNELS: favoriteChannelsSchema,
     DEFAULT_CHANNEL_FILTER: z.enum(DEFAULT_CHANNEL_FILTERS).default("favorites"),
-    HLS_ROOT: z.string().trim().min(1).default("/tmp/subcarrier/hls"),
+    HLS_ROOT: z.string().trim().min(1).default(DEFAULT_HLS_OUTPUT_ROOT),
     STREAM_HEARTBEAT_INTERVAL_MS: z.coerce.number().int().min(1_000).default(15_000),
     STREAM_IDLE_TIMEOUT_MS: z.coerce.number().int().min(1_000).default(30_000),
     STREAM_IDLE_GRACE_MS: z.coerce.number().int().min(0).default(5_000),

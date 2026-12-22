@@ -117,8 +117,8 @@ describe("ffmpeg-command", () => {
   });
 
   describe("generation ID and directory confinement", () => {
-    it("defaults HLS output root to /tmp/subcarrier/hls", () => {
-      expect(DEFAULT_HLS_OUTPUT_ROOT).toBe("/tmp/subcarrier/hls");
+    it("uses a dedicated default HLS root under the platform's real temp directory", () => {
+      expect(DEFAULT_HLS_OUTPUT_ROOT).toBe(process.platform === "darwin" ? "/private/tmp/subcarrier-hls" : "/tmp/subcarrier-hls");
       expect(HLS_VARIANTS).toEqual(["720p", "540p", "360p"]);
     });
 
@@ -126,7 +126,7 @@ describe("ffmpeg-command", () => {
       const genId = createGenerationId({ nowMs: 1_700_000_000_000, sequence: 7, randomHex: "ab12cd34" });
       expect(genId).toMatch(/^gen-[a-zA-Z0-9_-]+$/);
       expect(resolveGenerationDir(DEFAULT_HLS_OUTPUT_ROOT, genId)).toBe(
-        `/tmp/subcarrier/hls/${genId}`,
+        `${DEFAULT_HLS_OUTPUT_ROOT}/${genId}`,
       );
     });
 

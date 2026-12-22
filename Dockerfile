@@ -13,7 +13,7 @@ RUN npm run build && npm prune --omit=dev && mkdir -p apps/api/node_modules
 FROM node:26-bookworm-slim AS runtime
 
 ARG TARGETARCH
-ARG APP_VERSION=1.1.1
+ARG APP_VERSION=1.1.2
 LABEL org.opencontainers.image.title="Subcarrier" \
       org.opencontainers.image.description="Self-hosted web player for live TV from an HDHomeRun tuner" \
       org.opencontainers.image.version="${APP_VERSION}" \

@@ -41,7 +41,7 @@ describe("app runtime configuration", () => {
       guideRefreshIntervalMs: 900_000,
       favoriteChannels: [],
       defaultChannelFilter: "favorites",
-      hlsRoot: "/tmp/subcarrier/hls",
+      hlsRoot: process.platform === "darwin" ? "/private/tmp/subcarrier-hls" : "/tmp/subcarrier-hls",
       streamHeartbeatIntervalMs: 15_000,
       streamIdleTimeoutMs: 30_000,
       streamIdleGraceMs: 5_000,

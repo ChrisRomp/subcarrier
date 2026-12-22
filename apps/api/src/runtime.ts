@@ -13,6 +13,7 @@ import {
   type HeartbeatResult,
   type HlsVariant,
   type LeaseMutationOptions,
+  type StreamMutationOptions,
   type LeaveResult,
   type TuneRequest,
   type TuneResult,
@@ -152,7 +153,7 @@ export interface TunerBrokerLike {
   changeQuality(
     viewerToken: string,
     quality: HlsVariant,
-    options?: LeaseMutationOptions,
+    options?: StreamMutationOptions,
   ): Promise<ChangeQualityResult>;
   leave(viewerToken: string, options?: LeaseMutationOptions): Promise<LeaveResult>;
   heartbeat(viewerToken: string, options?: LeaseMutationOptions): Promise<HeartbeatResult>;
