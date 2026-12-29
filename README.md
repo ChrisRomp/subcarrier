@@ -52,7 +52,7 @@ DEFAULT_CHANNEL_FILTER=favorites
 SUBCARRIER_HOST_BIND=127.0.0.1
 SUBCARRIER_HOST_PORT=8080
 ALLOWED_HOSTS=
-TRUST_PROXY=loopback,uniquelocal
+TRUST_PROXY=false
 TRUST_PROXY_HOPS=1
 TRUST_PROXY_SECRET=
 ```
@@ -63,9 +63,9 @@ TRUST_PROXY_SECRET=
 - `DEFAULT_CHANNEL_FILTER`: optional; default `favorites`. Controls which channel list filter tab is selected when opening the web UI (`favorites` or `all`).
 - `SUBCARRIER_HOST_BIND` / `SUBCARRIER_HOST_PORT`: optional Compose-only values; defaults `127.0.0.1` / `8080`.
 - `ALLOWED_HOSTS`: defaults to empty, allowing `localhost` and literal IP addresses. **Before upgrading a deployment accessed by DNS name**, set this to every hostname clients use (e.g. `ALLOWED_HOSTS=tv.home.example,tv`). Use exact names, without schemes, ports, wildcards, or a trailing dot. Configure a reverse proxy to validate its public hostnames and preserve the original host and scheme, either directly or via forwarding headers it rebuilds. This is not authentication.
-- `TRUST_PROXY`: optional; app-process default `false`, Compose default `loopback,uniquelocal`. Set it only to the reverse-proxy peers/CIDRs that may supply forwarded host/protocol headers. The safe default trusts forwarded identity only at the immediate socket peer. Keep the host port on loopback unless a firewall or reverse proxy isolates direct backend access; a process that reaches the backend directly must not be able to impersonate the proxy.
+- `TRUST_PROXY`: optional; defaults to `false` in both the app and Compose. Direct clients and HTTP proxies that preserve `Host` need no proxy trust. If your proxy terminates HTTPS or rewrites `Host`, opt in with only the proxy addresses as seen by Subcarrier and configure the proxy to replace client-supplied forwarding headers. When upgrading, remove the old `loopback,uniquelocal` setting from `.env` or replace it with your specific isolated proxy addresses. Do not trust a Docker gateway or another peer if it also carries direct client traffic; isolate backend access to the proxy first.
 - `TRUST_PROXY_HOPS`: optional; default `1`, maximum `5`. Use `1` for a direct single proxy. A value greater than `1` requires `TRUST_PROXY` to contain at least that many explicit proxy IP addresses (not aliases or CIDRs), ordered from the backend's immediate peer outward, and requires `TRUST_PROXY_SECRET`.
-- `TRUST_PROXY_SECRET`: optional; default empty. When set, the edge proxy must discard any client-supplied `X-Subcarrier-Proxy-Secret`, `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Proto`, then rebuild the forwarding headers and set `X-Subcarrier-Proxy-Secret` to this at-least-16-character secret. A matching secret allows the HLS limiter to key by the trust-scoped client address; without it, HLS quota keys use the immediate peer address so rotating forwarded headers cannot bypass the quota (but clients behind one proxy share that peer bucket).
+- `TRUST_PROXY_SECRET`: optional; default empty. When set, the edge proxy must discard any client-supplied `X-Subcarrier-Proxy-Secret`, `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Proto`, then rebuild the forwarding headers and set `X-Subcarrier-Proxy-Secret` to this at-least-16-character secret. A matching secret lets the HLS limiter use the trust-scoped client address. Otherwise, the limiter groups requests by immediate peer and playback lease: viewers sharing a lease behind the same proxy share a quota, but other leases have separate quotas.
 
 The other runtime settings are optional and normally keep their defaults:
 

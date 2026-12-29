@@ -159,15 +159,18 @@ function createHlsRateLimitKeyGenerator(
   proxySecret: string | null,
 ) {
   return (request: FastifyRequest): string => {
-    const peerAddress = request.socket.remoteAddress;
     if (
       trustProxyEnabled &&
       matchesProxySecret(request.headers[PROXY_SECRET_HEADER], proxySecret) &&
       isIP(request.ip.split("%", 1)[0] ?? request.ip) !== 0
     ) {
-      return normalizeRateLimitAddress(request.ip);
+      return `client|${normalizeRateLimitAddress(request.ip)}`;
     }
-    return normalizeRateLimitAddress(peerAddress ?? request.ip);
+    // The app-level onRequest hook already confirmed this lease/generation.
+    // Share the peer quota within a lease (including retunes), not across leases.
+    const { leaseId } = request.params as { leaseId: string };
+    const peer = normalizeRateLimitAddress(request.socket.remoteAddress ?? "local");
+    return `lease|${peer}|${leaseId}`;
   };
 }
 
@@ -1185,6 +1188,14 @@ export function createApp(options: CreateAppOptions = {}): FastifyInstance {
 
   const webRoot = options.webRoot ?? resolveWebRoot();
   if (existsSync(webRoot)) {
+    app.addHook("onSend", async (_request, reply, payload) => {
+      const contentType = reply.getHeader("content-type");
+      if (typeof contentType === "string" && /^text\/html(?:;|$)/i.test(contentType)) {
+        reply.header("content-security-policy", "frame-ancestors 'none'");
+        reply.header("x-frame-options", "DENY");
+      }
+      return payload;
+    });
     void app.register(fastifyStatic, { root: webRoot, prefix: "/" });
     app.get("/", async (_request, reply) => reply.sendFile("index.html"));
   }

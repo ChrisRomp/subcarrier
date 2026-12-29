@@ -37,7 +37,8 @@ describe("GET /hls/:leaseId/:generationId/*", () => {
     await rm(tempRoot, { recursive: true, force: true });
   });
 
-  function createRuntimeWithStream(status: StreamStatus | null): AppRuntime {
+  function createRuntimeWithStream(status: StreamStatus | null, ...otherStreams: StreamStatus[]): AppRuntime {
+    const streams = status ? [status, ...otherStreams] : otherStreams;
     const emptySnapshot: CatalogSnapshot = {
       device: null,
       channels: [],
@@ -56,15 +57,10 @@ describe("GET /hls/:leaseId/:generationId/*", () => {
     const streamManager: StreamManagerLike = {
       status: ((leaseId?: string, generationId?: string) => {
         if (leaseId !== undefined) {
-          if (!status || status.leaseId !== leaseId) {
-            return null;
-          }
-          if (generationId !== undefined && status.generationId !== generationId) {
-            return null;
-          }
-          return status;
+          return streams.find((stream) => stream.leaseId === leaseId &&
+            (generationId === undefined || stream.generationId === generationId)) ?? null;
         }
-        return status ? [status] : [];
+        return streams;
       }) as StreamManagerLike["status"],
       shutdown: async () => {},
     };
@@ -287,6 +283,33 @@ describe("GET /hls/:leaseId/:generationId/*", () => {
     });
     expect(limited.headers["retry-after"]).toBeDefined();
   }, 15_000);
+
+  it.each([false, true])("scopes playback quotas across leases (authenticated proxy: %s)", async (authenticated) => {
+    const secret = "fixture-proxy-secret-for-playback";
+    const firstLease = activeStatus();
+    // Two distinct lease identities backed by the same fixture files.
+    const secondLease = { ...firstLease, leaseId: "lease-2", channel: "4.1", tunerId: "tuner1" };
+    app = createApp({
+      runtime: createRuntimeWithStream(firstLease, secondLease),
+      ...(authenticated ? { trustProxy: "loopback", trustProxySecret: secret } : {}),
+    });
+    const request = {
+      remoteAddress: "127.0.0.1",
+      headers: {
+        "x-forwarded-for": "192.0.2.10",
+        ...(authenticated ? { "x-subcarrier-proxy-secret": secret } : {}),
+      },
+    };
+
+    const playlist = await app.inject({ ...request, url: "/hls/lease-1/gen-active-001/master.m3u8" });
+    const variant = await app.inject({ ...request, url: "/hls/lease-1/gen-active-001/720p/index.m3u8" });
+    const otherPlaylist = await app.inject({ ...request, url: "/hls/lease-2/gen-active-001/master.m3u8" });
+
+    expect([playlist.statusCode, variant.statusCode, otherPlaylist.statusCode]).toEqual([200, 200, 200]);
+    expect(playlist.headers["x-ratelimit-remaining"]).toBe("599");
+    expect(variant.headers["x-ratelimit-remaining"]).toBe("598");
+    expect(otherPlaylist.headers["x-ratelimit-remaining"]).toBe(authenticated ? "597" : "599");
+  });
 
   it("keeps HLS rate-limit buckets separate for authenticated proxy client addresses", async () => {
     const proxyMarker = "edge-secret-value-32-characters!";
