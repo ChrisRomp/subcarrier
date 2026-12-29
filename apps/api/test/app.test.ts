@@ -1,3 +1,5 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -72,6 +74,25 @@ describe("resolveWebRoot", () => {
     expect(resolveWebRoot()).toBe(expected);
     expect(resolveWebRoot("file:///app/apps/api/dist/app.js")).toBe("/app/apps/web/dist");
   });
+});
+
+it("serves the player document only as a top-level page", async () => {
+  const webRoot = await mkdtemp(path.join(os.tmpdir(), "subcarrier-web-root-"));
+  const app = buildApp({ webRoot });
+  const document = "<!doctype html><title>Subcarrier</title>";
+  try {
+    await writeFile(path.join(webRoot, "index.html"), document);
+    for (const url of ["/", "/index.html"]) {
+      const response = await app.inject({ url });
+      expect(response.statusCode).toBe(200);
+      expect(response.body).toBe(document);
+      expect(response.headers["content-security-policy"]).toBe("frame-ancestors 'none'");
+      expect(response.headers["x-frame-options"]).toBe("DENY");
+    }
+  } finally {
+    await app.close();
+    await rm(webRoot, { recursive: true, force: true });
+  }
 });
 
 describe("hardware transcode readiness and watch error mapping", () => {

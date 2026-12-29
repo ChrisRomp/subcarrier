@@ -1327,6 +1327,22 @@ describe("CSRF, Origin/Host same-origin, JSON content-type, and reverse proxy tr
     }
   });
 
+  it("uses the direct authority by default for a private-network peer", async () => {
+    const { runtime } = createFakeRuntime();
+    app = createApp({ runtime, allowedHosts: "screen.home.test" });
+    const response = await app.inject({
+      url: "/api/channels",
+      remoteAddress: "172.18.0.1",
+      headers: {
+        host: "screen.home.test:8080",
+        origin: "http://screen.home.test:8080",
+        "x-forwarded-host": "edge.home.test",
+        "x-forwarded-proto": "https",
+      },
+    });
+    expect(response.statusCode).toBe(200);
+  });
+
   it("rejects cross-origin Origin or Sec-Fetch-Site: cross-site with 403", async () => {
     const { runtime } = createFakeRuntime();
     app = createApp({ runtime, allowedHosts: "subcarrier.tail1234.ts.net" });

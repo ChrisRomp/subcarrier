@@ -15,9 +15,8 @@ services:
       FAVORITE_CHANNELS: "${FAVORITE_CHANNELS:-}"
       DEFAULT_CHANNEL_FILTER: "${DEFAULT_CHANNEL_FILTER:-favorites}"
       ALLOWED_HOSTS: "${ALLOWED_HOSTS:-}"
-      # One trusted forwarding hop is the safe default. Multi-hop requires
-      # explicit proxy IPs plus a sanitizing edge that authenticates with the secret.
-      TRUST_PROXY: "${TRUST_PROXY:-loopback,uniquelocal}"
+      # Direct access ignores forwarded headers. Opt in for a known proxy.
+      TRUST_PROXY: "${TRUST_PROXY:-false}"
       TRUST_PROXY_HOPS: "${TRUST_PROXY_HOPS:-1}"
       TRUST_PROXY_SECRET: "${TRUST_PROXY_SECRET:-}"
     ports:
